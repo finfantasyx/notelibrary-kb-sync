@@ -1,0 +1,8 @@
+{
+  "name": "notelibrary-kb-sync",
+  "version": "1.0.0",
+  "description": "Multi-user login, role-based permissions, personal/public KB isolation, WebDAV sync, and operation history rollback.",
+  "main": "main.js",
+  "author": "T_T",
+  "license": "GPL-3.0"
+}
