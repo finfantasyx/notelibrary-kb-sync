@@ -1,6 +1,6 @@
 {
   "id": "notelibrary-kb-sync",
-  "name": "本地知识库",
+  "name": "NoteLibrary KB Sync",
   "version": "1.0.0",
   "minAppVersion": "1.0.0",
   "description": "Multi-user login, role-based permissions, personal/public KB isolation, WebDAV sync, and operation history rollback.",
