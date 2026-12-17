@@ -512,9 +512,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     if (this.user.role === 'admin') return true;
     const allowed = this.user.allowedFolders || [];
     if (allowed.length === 0) return true;
-    const segs = relPath.split('/');
-    const folderSegs = isDir ? segs : segs.slice(0, -1);
-    return allowed.some(f => (f.includes('/') ? (relPath === f || relPath.startsWith(f + '/')) : folderSegs.includes(f)));
+    return allowed.some(f => (isDir ? (relPath === f || relPath.startsWith(f + '/')) : relPath.startsWith(f + '/')));
   }
 
   canWritePath(relPath, isDir = false) {
