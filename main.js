@@ -32,6 +32,14 @@ const ROLE_LABELS = {
   viewer: '只读成员 (仅查看)'
 };
 
+function getOriginHeader(base) {
+  try {
+    return new URL(base).origin;
+  } catch {
+    return String(base || '').replace(/\/+$/, '');
+  }
+}
+
 function computeSimpleDiffLines(oldText, newText) {
   const a = String(oldText || '').split('\n');
   const b = String(newText || '').split('\n');
@@ -322,7 +330,7 @@ class ChuanshiSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('门户服务地址')
-      .setDesc('例如 http://localhost:3456 或局域网地址 http://192.168.3.17:3456')
+      .setDesc('例如 http://localhost:3456 或 https://xxx.ts.net:8443')
       .addText(t => t
         .setPlaceholder('http://localhost:3456')
         .setValue(this.plugin.settings.portalUrl)
@@ -372,7 +380,7 @@ class ChuanshiSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('同步范围（个人 / 公用知识库）')
-      .setDesc('选择在 Obsidian 中同步哪些空间的内容（需在启动器「用户管理」中为账号配置对应路径）')
+      .setDesc('选择在 Obsidian 中同步哪些空间的内容（需在启动器或 Web 端「用户管理」中为账号配置对应路径）')
       .addDropdown(d => d
         .addOption('all', '全部有权限目录')
         .addOption('personal', '仅个人知识库')
@@ -555,10 +563,15 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       return false;
     }
     try {
+      const origin = getOriginHeader(base);
       const res = await requestUrl({
         url: `${base}/api/login`,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Origin': origin,
+          'Referer': `${origin}/`
+        },
         body: JSON.stringify({ username: this.settings.username, password: this.settings.password }),
         throw: false
       });
@@ -597,8 +610,11 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
 
   async api(pathname, opts = {}, retried = false) {
     const base = (this.settings.portalUrl || '').replace(/\/+$/, '');
+    const origin = getOriginHeader(base);
     const headers = {
       'Content-Type': 'application/json',
+      'Origin': origin,
+      'Referer': `${origin}/`,
       ...(opts.headers || {})
     };
     if (this.settings.sessionCookie) headers.Cookie = this.settings.sessionCookie;
@@ -625,7 +641,11 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
 
   async fetchAssetBuffer(relPath) {
     const base = (this.settings.portalUrl || '').replace(/\/+$/, '');
-    const headers = {};
+    const origin = getOriginHeader(base);
+    const headers = {
+      'Origin': origin,
+      'Referer': `${origin}/`
+    };
     if (this.settings.sessionCookie) headers.Cookie = this.settings.sessionCookie;
     const res = await requestUrl({
       url: `${base}/api/asset?path=${encodeURIComponent(relPath)}`,
