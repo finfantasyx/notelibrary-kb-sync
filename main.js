@@ -12,7 +12,8 @@ const DEFAULT_SETTINGS = {
   autoSync: true,
   syncIntervalSec: 60,
   autoPushChanges: true,
-  hideBackupHistory: true
+  hideBackupHistory: true,
+  syncedMeta: {}
 };
 
 const ACTION_LABELS = {
@@ -38,6 +39,11 @@ function getOriginHeader(base) {
   } catch {
     return String(base || '').replace(/\/+$/, '');
   }
+}
+
+function getParentDir(relPath) {
+  const idx = relPath.lastIndexOf('/');
+  return idx === -1 ? '' : relPath.slice(0, idx);
 }
 
 function computeSimpleDiffLines(oldText, newText) {
@@ -393,7 +399,7 @@ class ChuanshiSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('开启定时自动双向同步')
-      .setDesc('定时触发门户与 WebDAV 双向同步，并更新本地仓库')
+      .setDesc('定时触发门户与 WebDAV 双向同步，并在本地与服务端之间双向同步笔记、文件夹和图片附件')
       .addToggle(t => t
         .setValue(this.plugin.settings.autoSync)
         .onChange(async v => {
@@ -414,8 +420,8 @@ class ChuanshiSettingTab extends PluginSettingTab {
         }));
 
     new Setting(containerEl)
-      .setName('本地编辑自动推送至门户与 WebDAV')
-      .setDesc('在 Obsidian 中保存、新建、重命名、删除文件/文件夹时自动同步到门户并生成版本历史（只读账号会自动拦截）')
+      .setName('本地编辑与拖入文件自动上传至门户与 WebDAV')
+      .setDesc('在 Obsidian 中编辑保存、新建、重命名、删除，或从资源管理器拖入文件夹/笔记/图片时自动上传并生成历史记录（只读账号会自动拦截）')
       .addToggle(t => t
         .setValue(this.plugin.settings.autoPushChanges)
         .onChange(async v => {
@@ -428,11 +434,21 @@ class ChuanshiSettingTab extends PluginSettingTab {
 module.exports = class ChuanshiKbPlugin extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    if (!this.settings.syncedMeta || typeof this.settings.syncedMeta !== 'object') {
+      this.settings.syncedMeta = {};
+    }
     this.user = null;
     this.isApplyingRemote = false;
     this.syncing = false;
+    this.flushingCreates = false;
     this.knownHashes = new Map();
+    for (const [k, v] of Object.entries(this.settings.syncedMeta)) {
+      if (v && v.h) this.knownHashes.set(k, v.h);
+    }
     this.modifyTimers = new Map();
+    this.pendingCreates = new Set();
+    this.createFlushTimer = null;
+    this.createFirstQueuedAt = 0;
 
     this.statusBarEl = this.addStatusBarItem();
     this.updateStatusBar();
@@ -447,6 +463,16 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       id: 'cskb-sync-now',
       name: '立即双向同步 (门户 + WebDAV)',
       callback: () => this.syncNow()
+    });
+    this.addCommand({
+      id: 'cskb-sync-active-file',
+      name: '双向同步当前打开的笔记',
+      checkCallback: checking => {
+        const f = this.app.workspace.getActiveFile();
+        if (!f) return false;
+        if (!checking) this.syncFileBidirectional(f);
+        return true;
+      }
     });
     this.addCommand({
       id: 'cskb-open-note-history',
@@ -465,12 +491,58 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     });
 
     this.registerEvent(this.app.workspace.on('file-open', () => this.updateStatusBar()));
+
+    // Right-click menu on folders and files in File Explorer / tabs
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
-      if (file instanceof TFile && file.extension === 'md') {
+      if (this.isIgnoredPath(file.path)) return;
+      if (file instanceof TFolder) {
         menu.addItem(item => item
-          .setTitle('📜 查看版本历史与回溯')
+          .setTitle('🔄 双向同步此文件夹')
+          .setIcon('refresh-cw')
+          .onClick(() => this.syncFolderBidirectional(file)));
+        menu.addItem(item => item
+          .setTitle('🔄 双向同步整个知识库')
+          .setIcon('refresh-cw')
+          .onClick(() => this.syncNow(false)));
+        menu.addItem(item => item
+          .setTitle('📜 查看全库操作历史与回溯')
           .setIcon('history')
-          .onClick(() => new HistoryModal(this, 'note', file.path).open()));
+          .onClick(() => new HistoryModal(this, 'all', '').open()));
+      } else if (file instanceof TFile) {
+        menu.addItem(item => item
+          .setTitle(file.extension === 'md' ? '🔄 双向同步此笔记' : '🔄 双向同步此文件')
+          .setIcon('refresh-cw')
+          .onClick(() => this.syncFileBidirectional(file)));
+        menu.addItem(item => item
+          .setTitle('🔄 双向同步整个知识库')
+          .setIcon('refresh-cw')
+          .onClick(() => this.syncNow(false)));
+        if (file.extension === 'md') {
+          menu.addItem(item => item
+            .setTitle('📜 查看版本历史与回溯')
+            .setIcon('history')
+            .onClick(() => new HistoryModal(this, 'note', file.path).open()));
+        }
+      }
+    }));
+
+    // Right-click menu inside the note editor
+    this.registerEvent(this.app.workspace.on('editor-menu', (menu, _editor, view) => {
+      const f = view && view.file;
+      if (f instanceof TFile && !this.isIgnoredPath(f.path)) {
+        menu.addSeparator();
+        menu.addItem(item => item
+          .setTitle('🔄 双向同步当前笔记')
+          .setIcon('refresh-cw')
+          .onClick(() => this.syncFileBidirectional(f)));
+        menu.addItem(item => item
+          .setTitle('🔄 双向同步整个知识库')
+          .setIcon('refresh-cw')
+          .onClick(() => this.syncNow(false)));
+        menu.addItem(item => item
+          .setTitle('📜 查看当前笔记历史与回溯')
+          .setIcon('history')
+          .onClick(() => new HistoryModal(this, 'note', f.path).open()));
       }
     }));
 
@@ -489,12 +561,60 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
 
   onunload() {
     if (this.syncTimer) clearInterval(this.syncTimer);
+    if (this.createFlushTimer) clearTimeout(this.createFlushTimer);
     for (const t of this.modifyTimers.values()) clearTimeout(t);
     this.modifyTimers.clear();
   }
 
   async saveSettings() {
     await this.saveData(this.settings);
+  }
+
+  setMeta(relPath, localMtime, remoteMtime, size, hash = null) {
+    const prev = this.settings.syncedMeta[relPath] || {};
+    const next = {
+      lm: localMtime != null ? localMtime : (prev.lm || 0),
+      rm: remoteMtime != null ? remoteMtime : (prev.rm || 0),
+      sz: size != null ? size : (prev.sz || 0)
+    };
+    if (hash) {
+      next.h = hash;
+      this.knownHashes.set(relPath, hash);
+    } else if (prev.h) {
+      next.h = prev.h;
+    }
+    this.settings.syncedMeta[relPath] = next;
+  }
+
+  deleteMetaByPrefix(relPath) {
+    for (const key of Object.keys(this.settings.syncedMeta)) {
+      if (key === relPath || key.startsWith(relPath + '/')) {
+        delete this.settings.syncedMeta[key];
+      }
+    }
+    for (const key of Array.from(this.knownHashes.keys())) {
+      if (key === relPath || key.startsWith(relPath + '/')) {
+        this.knownHashes.delete(key);
+      }
+    }
+  }
+
+  renameMetaByPrefix(oldPath, newPath) {
+    const updates = [];
+    for (const key of Object.keys(this.settings.syncedMeta)) {
+      if (key === oldPath || key.startsWith(oldPath + '/')) {
+        const nextKey = newPath + key.slice(oldPath.length);
+        updates.push([key, nextKey, this.settings.syncedMeta[key]]);
+      }
+    }
+    for (const [oldK, newK, val] of updates) {
+      delete this.settings.syncedMeta[oldK];
+      this.settings.syncedMeta[newK] = val;
+      if (this.knownHashes.has(oldK)) {
+        this.knownHashes.set(newK, this.knownHashes.get(oldK));
+        this.knownHashes.delete(oldK);
+      }
+    }
   }
 
   restartSyncTimer() {
@@ -521,6 +641,15 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     const allowed = this.user.allowedFolders || [];
     if (allowed.length === 0) return true;
     return allowed.some(f => (isDir ? (relPath === f || relPath.startsWith(f + '/')) : relPath.startsWith(f + '/')));
+  }
+
+  isInSyncScope(relPath, isDir = false) {
+    if (!this.user) return false;
+    const scope = this.settings.syncScope || 'all';
+    if (scope === 'all') return this.isPathAllowed(relPath, isDir);
+    const list = scope === 'personal' ? (this.user.personalFolders || []) : (this.user.publicFolders || []);
+    if (list.length === 0) return false;
+    return list.some(f => (isDir ? (relPath === f || relPath.startsWith(f + '/')) : relPath.startsWith(f + '/')));
   }
 
   canWritePath(relPath, isDir = false) {
@@ -554,6 +683,11 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         await this.login(true);
       }
     }
+  }
+
+  async ensureLoggedIn(silent = false) {
+    if (this.user) return true;
+    return await this.login(silent);
   }
 
   async login(silent = false) {
@@ -639,6 +773,41 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     return data;
   }
 
+  async uploadBinaryFile(file, skipSync = false, retried = false) {
+    const base = (this.settings.portalUrl || '').replace(/\/+$/, '');
+    const origin = getOriginHeader(base);
+    const buf = await this.app.vault.readBinary(file);
+    const headers = {
+      'Content-Type': 'application/octet-stream',
+      'Origin': origin,
+      'Referer': `${origin}/`
+    };
+    if (this.settings.sessionCookie) headers.Cookie = this.settings.sessionCookie;
+    const qs = `path=${encodeURIComponent(file.path)}${skipSync ? '&skipSync=1' : ''}`;
+    const res = await requestUrl({
+      url: `${base}/api/file?${qs}`,
+      method: 'PUT',
+      headers,
+      body: buf,
+      throw: false
+    });
+    if (res.status === 401 && !retried && this.settings.username && this.settings.password) {
+      const ok = await this.login(true);
+      if (ok) return this.uploadBinaryFile(file, skipSync, true);
+    }
+    const data = res.json || {};
+    if (res.status < 200 || res.status >= 300) {
+      const msg = res.status === 404
+        ? '服务端版本较旧，不支持原路径上传图片/附件，请更新并重启知识库服务端'
+        : (data.error || `HTTP ${res.status}`);
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+    this.setMeta(file.path, file.stat.mtime, data.mtimeMs || Date.now(), data.size != null ? data.size : file.stat.size, data.hash || null);
+    return data;
+  }
+
   async fetchAssetBuffer(relPath) {
     const base = (this.settings.portalUrl || '').replace(/\/+$/, '');
     const origin = getOriginHeader(base);
@@ -670,19 +839,206 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     }
   }
 
+  collectLocalItemsUnder(rootFolder) {
+    const folders = [];
+    const files = [];
+    const walk = node => {
+      if (!node || this.isIgnoredPath(node.path)) return;
+      if (node instanceof TFolder) {
+        if (node.path) folders.push(node);
+        for (const child of (node.children || [])) {
+          walk(child);
+        }
+      } else if (node instanceof TFile) {
+        files.push(node);
+      }
+    };
+    if (rootFolder instanceof TFolder) {
+      walk(rootFolder);
+    } else if (rootFolder instanceof TFile && !this.isIgnoredPath(rootFolder.path)) {
+      files.push(rootFolder);
+    }
+    return { folders, files };
+  }
+
+  flattenRemoteTree(nodes) {
+    const folders = new Set();
+    const files = new Map();
+    const walk = list => {
+      for (const n of (list || [])) {
+        if (n.type === 'folder') {
+          folders.add(n.path);
+          walk(n.children);
+        } else if (n.type === 'file') {
+          files.set(n.path, n);
+        }
+      }
+    };
+    walk(nodes);
+    return { folders, files };
+  }
+
   async syncNow(silent = false) {
     if (this.syncing) return;
-    if (!this.user) {
-      const ok = await this.login(silent);
-      if (!ok) return;
-    }
+    if (!(await this.ensureLoggedIn(silent))) return;
     this.syncing = true;
+    let pulled = 0;
+    let pushedFiles = 0;
+    let pushedFolders = 0;
+    let failed = 0;
     try {
-      if (this.user.role === 'admin' || this.user.role === 'editor') {
+      const canWrite = this.user.role === 'admin' || this.user.role === 'editor';
+      if (canWrite) {
         await this.api('/api/sync', { method: 'POST' }).catch(() => {});
       }
-      const count = await this.syncFromServerOnly();
-      if (!silent) new Notice(`🔄 同步完成（更新/拉取 ${count} 项）`);
+      const scope = this.settings.syncScope || 'all';
+      const data = await this.api(`/api/tree?scope=${encodeURIComponent(scope)}`);
+      const { folders: remoteFolders, files: remoteFiles } = this.flattenRemoteTree(data.tree);
+
+      // 1. Pull missing remote folders & missing/newer remote files
+      this.isApplyingRemote = true;
+      try {
+        const sortedRemoteDirs = Array.from(remoteFolders).sort((a, b) => a.split('/').length - b.split('/').length);
+        for (const dir of sortedRemoteDirs) {
+          if (!this.app.vault.getAbstractFileByPath(dir)) {
+            await this.ensureFolder(dir);
+          }
+        }
+        for (const [rfPath, rf] of remoteFiles.entries()) {
+          const local = this.app.vault.getAbstractFileByPath(rfPath);
+          const meta = this.settings.syncedMeta[rfPath];
+          const isMd = rfPath.toLowerCase().endsWith('.md');
+          const remoteChanged = !meta || Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz;
+
+          if (!(local instanceof TFile)) {
+            const parentDir = getParentDir(rfPath);
+            await this.ensureFolder(parentDir);
+            if (isMd) {
+              const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+              const created = await this.app.vault.create(rfPath, noteData.content);
+              this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+              pulled++;
+            } else {
+              const buf = await this.fetchAssetBuffer(rfPath);
+              if (buf) {
+                const created = await this.app.vault.createBinary(rfPath, buf);
+                this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size);
+                pulled++;
+              }
+            }
+          } else {
+            const localChanged = !meta || Math.abs(local.stat.mtime - meta.lm) > 2000 || local.stat.size !== meta.sz;
+            if (!localChanged && !remoteChanged) continue;
+            if (remoteChanged && !localChanged) {
+              if (isMd) {
+                const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+                const curText = await this.app.vault.read(local);
+                if (curText !== noteData.content) {
+                  await this.app.vault.modify(local, noteData.content);
+                  pulled++;
+                }
+                this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+              } else {
+                const buf = await this.fetchAssetBuffer(rfPath);
+                if (buf) {
+                  await this.app.vault.modifyBinary(local, buf);
+                  this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size);
+                  pulled++;
+                }
+              }
+            } else if (!meta && Math.abs(local.stat.mtime - rf.mtimeMs) > 2000) {
+              // Never synced before: pull if remote is newer
+              if (rf.mtimeMs > local.stat.mtime) {
+                if (isMd) {
+                  const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+                  const curText = await this.app.vault.read(local);
+                  if (curText !== noteData.content) {
+                    await this.app.vault.modify(local, noteData.content);
+                    pulled++;
+                  }
+                  this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+                } else if (local.stat.size !== rf.size) {
+                  const buf = await this.fetchAssetBuffer(rfPath);
+                  if (buf) {
+                    await this.app.vault.modifyBinary(local, buf);
+                    this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size);
+                    pulled++;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } finally {
+        this.isApplyingRemote = false;
+      }
+
+      // 2. Push local-only folders/files & locally modified files (when writable)
+      if (canWrite && this.settings.autoPushChanges) {
+        const localFoldersToPush = [];
+        const localFilesToPush = [];
+        const walkLocal = node => {
+          if (!node || this.isIgnoredPath(node.path)) return;
+          if (node instanceof TFolder) {
+            if (node.path && this.isInSyncScope(node.path, true) && this.canWritePath(node.path, true) && !remoteFolders.has(node.path)) {
+              localFoldersToPush.push(node.path);
+            }
+            for (const c of (node.children || [])) walkLocal(c);
+          } else if (node instanceof TFile) {
+            if (!this.isInSyncScope(node.path, false) || !this.canWritePath(node.path, false)) return;
+            const rf = remoteFiles.get(node.path);
+            const meta = this.settings.syncedMeta[node.path];
+            if (!rf) {
+              // Skip untouched files that were previously synced and later deleted on server
+              const untouchedSinceSync = meta && Math.abs(node.stat.mtime - meta.lm) <= 2000 && node.stat.size === meta.sz;
+              if (!untouchedSinceSync) {
+                localFilesToPush.push({ file: node, isNew: true, remote: null });
+              }
+            } else {
+              const localChanged = meta
+                ? (Math.abs(node.stat.mtime - meta.lm) > 2000 || node.stat.size !== meta.sz)
+                : (node.stat.mtime > rf.mtimeMs + 2000);
+              if (localChanged) {
+                localFilesToPush.push({ file: node, isNew: false, remote: rf });
+              }
+            }
+          }
+        };
+        walkLocal(this.app.vault.getRoot());
+
+        localFoldersToPush.sort((a, b) => a.split('/').length - b.split('/').length);
+        for (const dirPath of localFoldersToPush) {
+          try {
+            await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: dirPath, skipSync: true }) });
+            pushedFolders++;
+          } catch {
+            failed++;
+          }
+        }
+        for (const item of localFilesToPush) {
+          try {
+            if (item.file.extension === 'md') {
+              const ok = await this.pushNote(item.file, item.isNew, true);
+              if (ok) pushedFiles++;
+            } else {
+              await this.uploadBinaryFile(item.file, true);
+              pushedFiles++;
+            }
+          } catch (err) {
+            failed++;
+            if (!silent) new Notice(`上传失败「${item.file.path}」: ${err.message}`);
+          }
+        }
+        if (pushedFolders > 0 || pushedFiles > 0) {
+          await this.api('/api/sync', { method: 'POST' }).catch(() => {});
+        }
+      }
+
+      await this.saveSettings();
+      if (!silent) {
+        const failTxt = failed > 0 ? `，失败 ${failed} 项` : '';
+        new Notice(`🔄 双向同步完成（拉取 ${pulled} 项，上传 ${pushedFiles} 项，新建目录 ${pushedFolders} 个${failTxt}）`);
+      }
     } catch (err) {
       if (!silent) new Notice('❌ 同步失败: ' + err.message);
     } finally {
@@ -693,55 +1049,43 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
   async syncFromServerOnly() {
     const scope = this.settings.syncScope || 'all';
     const data = await this.api(`/api/tree?scope=${encodeURIComponent(scope)}`);
-    const remoteFiles = [];
-    const remoteFolders = [];
-    const walk = nodes => {
-      for (const n of (nodes || [])) {
-        if (n.type === 'folder') {
-          remoteFolders.push(n.path);
-          walk(n.children);
-        } else if (n.type === 'file') {
-          remoteFiles.push(n);
-        }
-      }
-    };
-    walk(data.tree);
+    const { folders: remoteFolders, files: remoteFiles } = this.flattenRemoteTree(data.tree);
 
     let updatedCount = 0;
     this.isApplyingRemote = true;
     try {
-      for (const dir of remoteFolders) {
+      for (const dir of Array.from(remoteFolders).sort((a, b) => a.split('/').length - b.split('/').length)) {
         if (!this.app.vault.getAbstractFileByPath(dir)) {
           await this.ensureFolder(dir);
         }
       }
-      for (const rf of remoteFiles) {
-        const local = this.app.vault.getAbstractFileByPath(rf.path);
-        const isMd = rf.path.toLowerCase().endsWith('.md');
+      for (const [rfPath, rf] of remoteFiles.entries()) {
+        const local = this.app.vault.getAbstractFileByPath(rfPath);
+        const isMd = rfPath.toLowerCase().endsWith('.md');
         if (isMd) {
           const needsFetch = !(local instanceof TFile) || Math.abs(local.stat.mtime - rf.mtimeMs) > 2000;
           if (needsFetch) {
-            const noteData = await this.api(`/api/note?path=${encodeURIComponent(rf.path)}`);
+            const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
             if (local instanceof TFile) {
               const curText = await this.app.vault.read(local);
               if (curText !== noteData.content) {
                 await this.app.vault.modify(local, noteData.content);
                 updatedCount++;
               }
+              this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
             } else {
-              const parentDir = rf.path.includes('/') ? rf.path.slice(0, rf.path.lastIndexOf('/')) : '';
-              await this.ensureFolder(parentDir);
-              await this.app.vault.create(rf.path, noteData.content);
+              await this.ensureFolder(getParentDir(rfPath));
+              const created = await this.app.vault.create(rfPath, noteData.content);
+              this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
               updatedCount++;
             }
-            if (noteData.hash) this.knownHashes.set(rf.path, noteData.hash);
           }
         } else if (!(local instanceof TFile)) {
-          const buf = await this.fetchAssetBuffer(rf.path);
+          const buf = await this.fetchAssetBuffer(rfPath);
           if (buf) {
-            const parentDir = rf.path.includes('/') ? rf.path.slice(0, rf.path.lastIndexOf('/')) : '';
-            await this.ensureFolder(parentDir);
-            await this.app.vault.createBinary(rf.path, buf);
+            await this.ensureFolder(getParentDir(rfPath));
+            const created = await this.app.vault.createBinary(rfPath, buf);
+            this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size);
             updatedCount++;
           }
         }
@@ -749,67 +1093,403 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     } finally {
       this.isApplyingRemote = false;
     }
+    await this.saveSettings();
     return updatedCount;
+  }
+
+  async syncFileBidirectional(file) {
+    if (!(file instanceof TFile) || this.isIgnoredPath(file.path)) return;
+    if (!(await this.ensureLoggedIn(false))) return;
+    const canWrite = this.canWritePath(file.path, false);
+    const isMd = file.extension === 'md';
+    try {
+      if (canWrite) {
+        await this.api('/api/sync', { method: 'POST' }).catch(() => {});
+      }
+      if (isMd) {
+        let remoteNote = null;
+        try {
+          remoteNote = await this.api(`/api/note?path=${encodeURIComponent(file.path)}`);
+        } catch (err) {
+          if (err.status !== 404) throw err;
+        }
+        const localText = await this.app.vault.read(file);
+        if (!remoteNote) {
+          if (!canWrite) {
+            new Notice(`🔒 服务端无「${file.name}」，且当前账号无写入权限`);
+            return;
+          }
+          const ok = await this.pushNote(file, true, false);
+          if (ok) new Notice(`⬆️ 已上传新笔记「${file.name}」并触发 WebDAV 同步`);
+          return;
+        }
+        if (localText === remoteNote.content) {
+          this.setMeta(file.path, file.stat.mtime, remoteNote.mtimeMs, file.stat.size, remoteNote.hash || null);
+          await this.saveSettings();
+          new Notice(`✅ 「${file.name}」已是最新，无需同步`);
+          return;
+        }
+        const meta = this.settings.syncedMeta[file.path];
+        const localChanged = meta ? (Math.abs(file.stat.mtime - meta.lm) > 2000 || file.stat.size !== meta.sz) : false;
+        const remoteChanged = meta ? (Math.abs(remoteNote.mtimeMs - meta.rm) > 2000) : false;
+
+        if (!canWrite || (remoteChanged && !localChanged) || (!meta && remoteNote.mtimeMs > file.stat.mtime + 2000)) {
+          this.isApplyingRemote = true;
+          try {
+            await this.app.vault.modify(file, remoteNote.content);
+            this.setMeta(file.path, file.stat.mtime, remoteNote.mtimeMs, file.stat.size, remoteNote.hash || null);
+            await this.saveSettings();
+            new Notice(`⬇️ 已从服务端拉取更新「${file.name}」`);
+          } finally {
+            this.isApplyingRemote = false;
+          }
+        } else {
+          const ok = await this.pushNote(file, false, false);
+          if (ok) new Notice(`⬆️ 已推送「${file.name}」至服务端与 WebDAV`);
+        }
+      } else {
+        const treeData = await this.api('/api/tree?scope=all');
+        const { files: remoteFiles } = this.flattenRemoteTree(treeData.tree);
+        const rf = remoteFiles.get(file.path);
+        if (!rf) {
+          if (!canWrite) {
+            new Notice(`🔒 服务端无「${file.name}」，且当前账号无写入权限`);
+            return;
+          }
+          await this.uploadBinaryFile(file, false);
+          await this.saveSettings();
+          new Notice(`⬆️ 已上传文件「${file.name}」并触发 WebDAV 同步`);
+          return;
+        }
+        const meta = this.settings.syncedMeta[file.path];
+        const localChanged = meta ? (Math.abs(file.stat.mtime - meta.lm) > 2000 || file.stat.size !== meta.sz) : (file.stat.size !== rf.size && file.stat.mtime > rf.mtimeMs);
+        const remoteChanged = meta ? (Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz) : (file.stat.size !== rf.size && rf.mtimeMs >= file.stat.mtime);
+        if (!localChanged && !remoteChanged) {
+          new Notice(`✅ 「${file.name}」已是最新，无需同步`);
+        } else if (canWrite && localChanged && !remoteChanged) {
+          await this.uploadBinaryFile(file, false);
+          await this.saveSettings();
+          new Notice(`⬆️ 已上传更新「${file.name}」至服务端与 WebDAV`);
+        } else {
+          const buf = await this.fetchAssetBuffer(file.path);
+          if (buf) {
+            this.isApplyingRemote = true;
+            try {
+              await this.app.vault.modifyBinary(file, buf);
+              this.setMeta(file.path, file.stat.mtime, rf.mtimeMs, rf.size);
+              await this.saveSettings();
+              new Notice(`⬇️ 已从服务端拉取更新「${file.name}」`);
+            } finally {
+              this.isApplyingRemote = false;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      new Notice(`❌ 同步「${file.name}」失败: ${err.message}`);
+    }
+  }
+
+  async syncFolderBidirectional(folder) {
+    if (!(folder instanceof TFolder)) return;
+    if (folder.path === '/' || folder.path === '') return this.syncNow(false);
+    if (this.isIgnoredPath(folder.path)) return;
+    if (!(await this.ensureLoggedIn(false))) return;
+    const prefix = folder.path;
+    const canWriteFolder = this.canWritePath(prefix, true);
+    let createdDirs = 0;
+    let uploaded = 0;
+    let pulled = 0;
+    let skippedNoPerm = 0;
+    let failed = 0;
+
+    new Notice(`🔄 正在双向同步文件夹「${folder.name}」...`);
+    try {
+      if (this.user.role === 'admin' || this.user.role === 'editor') {
+        await this.api('/api/sync', { method: 'POST' }).catch(() => {});
+      }
+      const treeData = await this.api('/api/tree?scope=all');
+      const { folders: allRemoteFolders, files: allRemoteFiles } = this.flattenRemoteTree(treeData.tree);
+      const remoteFolders = new Set(Array.from(allRemoteFolders).filter(d => d === prefix || d.startsWith(prefix + '/')));
+      const remoteFiles = new Map();
+      for (const [k, v] of allRemoteFiles.entries()) {
+        if (k.startsWith(prefix + '/')) remoteFiles.set(k, v);
+      }
+
+      const { folders: localFolders, files: localFiles } = this.collectLocalItemsUnder(folder);
+
+      // 1. Push local folders missing on server
+      localFolders.sort((a, b) => a.path.split('/').length - b.path.split('/').length);
+      for (const d of localFolders) {
+        if (remoteFolders.has(d.path)) continue;
+        if (!this.canWritePath(d.path, true)) { skippedNoPerm++; continue; }
+        try {
+          await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: d.path, skipSync: true }) });
+          createdDirs++;
+        } catch {
+          failed++;
+        }
+      }
+
+      // 2. Push missing or locally changed files (both .md and binary/images)
+      for (const f of localFiles) {
+        const rf = remoteFiles.get(f.path);
+        const canWriteF = this.canWritePath(f.path, false);
+        const meta = this.settings.syncedMeta[f.path];
+        if (!rf) {
+          if (!canWriteF) { skippedNoPerm++; continue; }
+          try {
+            if (f.extension === 'md') {
+              const ok = await this.pushNote(f, true, true);
+              if (ok) uploaded++;
+            } else {
+              await this.uploadBinaryFile(f, true);
+              uploaded++;
+            }
+          } catch (err) {
+            failed++;
+            new Notice(`上传失败「${f.name}」: ${err.message}`);
+          }
+        } else {
+          const localChanged = meta ? (Math.abs(f.stat.mtime - meta.lm) > 2000 || f.stat.size !== meta.sz) : (f.stat.mtime > rf.mtimeMs + 2000);
+          const remoteChanged = meta ? (Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz) : (rf.mtimeMs > f.stat.mtime + 2000);
+          if (canWriteF && localChanged && !remoteChanged) {
+            try {
+              if (f.extension === 'md') {
+                const ok = await this.pushNote(f, false, true);
+                if (ok) uploaded++;
+              } else {
+                await this.uploadBinaryFile(f, true);
+                uploaded++;
+              }
+            } catch {
+              failed++;
+            }
+          }
+        }
+      }
+
+      // 3. Pull missing or remotely changed folders & files under this folder
+      this.isApplyingRemote = true;
+      try {
+        for (const dir of Array.from(remoteFolders).sort((a, b) => a.split('/').length - b.split('/').length)) {
+          if (!this.app.vault.getAbstractFileByPath(dir)) {
+            await this.ensureFolder(dir);
+          }
+        }
+        for (const [rfPath, rf] of remoteFiles.entries()) {
+          const local = this.app.vault.getAbstractFileByPath(rfPath);
+          const meta = this.settings.syncedMeta[rfPath];
+          const isMd = rfPath.toLowerCase().endsWith('.md');
+          const remoteChanged = !meta || Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz;
+          if (!(local instanceof TFile)) {
+            await this.ensureFolder(getParentDir(rfPath));
+            if (isMd) {
+              const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+              const created = await this.app.vault.create(rfPath, noteData.content);
+              this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+              pulled++;
+            } else {
+              const buf = await this.fetchAssetBuffer(rfPath);
+              if (buf) {
+                const created = await this.app.vault.createBinary(rfPath, buf);
+                this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size);
+                pulled++;
+              }
+            }
+          } else {
+            const localChanged = !meta || Math.abs(local.stat.mtime - meta.lm) > 2000 || local.stat.size !== meta.sz;
+            if (remoteChanged && !localChanged) {
+              if (isMd) {
+                const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+                const curText = await this.app.vault.read(local);
+                if (curText !== noteData.content) {
+                  await this.app.vault.modify(local, noteData.content);
+                  pulled++;
+                }
+                this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+              } else {
+                const buf = await this.fetchAssetBuffer(rfPath);
+                if (buf) {
+                  await this.app.vault.modifyBinary(local, buf);
+                  this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size);
+                  pulled++;
+                }
+              }
+            }
+          }
+        }
+      } finally {
+        this.isApplyingRemote = false;
+      }
+
+      if (canWriteFolder && (createdDirs > 0 || uploaded > 0)) {
+        await this.api('/api/sync', { method: 'POST' }).catch(() => {});
+      }
+      await this.saveSettings();
+      const extra = [];
+      if (skippedNoPerm > 0) extra.push(`无权限跳过 ${skippedNoPerm} 项`);
+      if (failed > 0) extra.push(`失败 ${failed} 项`);
+      new Notice(`✅ 文件夹「${folder.name}」同步完成（新建目录 ${createdDirs}，上传 ${uploaded}，拉取 ${pulled}${extra.length ? '，' + extra.join('，') : ''}）`);
+    } catch (err) {
+      new Notice(`❌ 同步文件夹「${folder.name}」失败: ${err.message}`);
+    }
   }
 
   onLocalModify(file) {
     if (this.isApplyingRemote || !this.settings.autoPushChanges || !this.user) return;
-    if (!(file instanceof TFile) || file.extension !== 'md' || this.isIgnoredPath(file.path)) return;
+    if (!(file instanceof TFile) || this.isIgnoredPath(file.path)) return;
     if (!this.canWritePath(file.path)) {
-      new Notice(`🔒 当前账号无权修改「${file.path}」，改动未上传到门户`);
+      if (file.extension === 'md') {
+        new Notice(`🔒 当前账号无权修改「${file.path}」，改动未上传到门户`);
+      }
       return;
     }
     if (this.modifyTimers.has(file.path)) clearTimeout(this.modifyTimers.get(file.path));
-    this.modifyTimers.set(file.path, setTimeout(() => {
+    this.modifyTimers.set(file.path, setTimeout(async () => {
       this.modifyTimers.delete(file.path);
-      this.pushNote(file);
+      if (file.extension === 'md') {
+        await this.pushNote(file, false, false);
+        await this.saveSettings();
+      } else {
+        try {
+          await this.uploadBinaryFile(file, false);
+          await this.saveSettings();
+        } catch (err) {
+          new Notice(`上传文件「${file.name}」失败: ${err.message}`);
+        }
+      }
     }, 1200));
   }
 
-  async pushNote(file, force = false) {
+  async pushNote(file, force = false, skipSync = false) {
     try {
       const content = await this.app.vault.read(file);
       const baseHash = force ? undefined : this.knownHashes.get(file.path);
       const res = await this.api('/api/note', {
         method: 'PUT',
-        body: JSON.stringify({ path: file.path, content, baseHash, force })
+        body: JSON.stringify({ path: file.path, content, baseHash, force, skipSync })
       });
-      if (res.hash) this.knownHashes.set(file.path, res.hash);
+      this.setMeta(file.path, file.stat.mtime, res.mtimeMs || Date.now(), res.size != null ? res.size : file.stat.size, res.hash || null);
+      return true;
     } catch (err) {
       if (err.status === 409 && err.data && err.data.serverContent != null) {
         new ConflictModal(this.app, file.path, err.data.serverContent, async choice => {
           if (choice === 'force') {
-            await this.pushNote(file, true);
-            new Notice('✅ 已强制覆盖服务器版本');
+            const ok = await this.pushNote(file, true, false);
+            if (ok) {
+              await this.saveSettings();
+              new Notice('✅ 已强制覆盖服务器版本');
+            }
           } else {
             this.isApplyingRemote = true;
             try {
               await this.app.vault.modify(file, err.data.serverContent);
-              if (err.data.serverHash) this.knownHashes.set(file.path, err.data.serverHash);
+              this.setMeta(file.path, file.stat.mtime, err.data.serverMtimeMs || Date.now(), file.stat.size, err.data.serverHash || null);
+              await this.saveSettings();
               new Notice('✅ 已恢复为服务器最新版本');
             } finally {
               this.isApplyingRemote = false;
             }
           }
         }).open();
+        return false;
       } else {
         new Notice('上传笔记失败: ' + err.message);
+        return false;
       }
     }
   }
 
-  async onLocalCreate(file) {
+  onLocalCreate(file) {
     if (this.isApplyingRemote || !this.settings.autoPushChanges || !this.user) return;
     if (this.isIgnoredPath(file.path)) return;
-    const isDir = file instanceof TFolder;
-    if (!this.canWritePath(file.path, isDir)) return;
+    this.pendingCreates.add(file.path);
+    if (!this.createFirstQueuedAt) this.createFirstQueuedAt = Date.now();
+    if (this.createFlushTimer) clearTimeout(this.createFlushTimer);
+    const elapsed = Date.now() - this.createFirstQueuedAt;
+    const wait = elapsed >= 2500 ? 100 : 800;
+    this.createFlushTimer = setTimeout(() => {
+      this.createFlushTimer = null;
+      this.createFirstQueuedAt = 0;
+      this.flushPendingCreates();
+    }, wait);
+  }
+
+  async flushPendingCreates() {
+    if (this.flushingCreates || this.pendingCreates.size === 0) return;
+    this.flushingCreates = true;
+    const batchPaths = Array.from(this.pendingCreates);
+    this.pendingCreates.clear();
+
+    const folderMap = new Map();
+    const fileMap = new Map();
+    for (const p of batchPaths) {
+      const af = this.app.vault.getAbstractFileByPath(p);
+      if (!af) continue;
+      const { folders, files } = this.collectLocalItemsUnder(af);
+      for (const d of folders) folderMap.set(d.path, d);
+      for (const f of files) fileMap.set(f.path, f);
+    }
+
+    let okFolders = 0;
+    let okMd = 0;
+    let okBin = 0;
+    let skipped = 0;
+    let failed = 0;
+    let lastError = '';
+
     try {
-      if (isDir) {
-        await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: file.path }) });
-      } else if (file instanceof TFile && file.extension === 'md') {
-        await this.pushNote(file, true);
+      const sortedFolders = Array.from(folderMap.values()).sort((a, b) => a.path.split('/').length - b.path.split('/').length);
+      for (const d of sortedFolders) {
+        if (!this.canWritePath(d.path, true)) { skipped++; continue; }
+        try {
+          await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: d.path, skipSync: true }) });
+          okFolders++;
+        } catch (err) {
+          failed++;
+          lastError = err.message;
+        }
       }
-    } catch {}
+
+      const allFiles = Array.from(fileMap.values());
+      for (const f of allFiles) {
+        if (!this.canWritePath(f.path, false)) { skipped++; continue; }
+        try {
+          if (f.extension === 'md') {
+            const ok = await this.pushNote(f, true, true);
+            if (ok) okMd++;
+          } else {
+            await this.uploadBinaryFile(f, true);
+            okBin++;
+          }
+        } catch (err) {
+          failed++;
+          lastError = err.message;
+        }
+      }
+
+      if (okFolders > 0 || okMd > 0 || okBin > 0) {
+        await this.api('/api/sync', { method: 'POST' }).catch(() => {});
+        await this.saveSettings();
+      }
+
+      const total = okFolders + okMd + okBin;
+      if (total > 1 || okBin > 0 || failed > 0 || skipped > 0) {
+        const parts = [];
+        if (okFolders > 0) parts.push(`文件夹 ${okFolders} 个`);
+        if (okMd > 0) parts.push(`笔记 ${okMd} 篇`);
+        if (okBin > 0) parts.push(`图片/附件 ${okBin} 个`);
+        if (skipped > 0) parts.push(`无权限跳过 ${skipped} 项`);
+        if (failed > 0) parts.push(`失败 ${failed} 项${lastError ? `(${lastError})` : ''}`);
+        new Notice(`📤 自动同步新建/拖入内容：${parts.join('、')}`);
+      }
+    } finally {
+      this.flushingCreates = false;
+      if (this.pendingCreates.size > 0) {
+        this.createFlushTimer = setTimeout(() => this.flushPendingCreates(), 300);
+      }
+    }
   }
 
   async onLocalDelete(file) {
@@ -822,8 +1502,11 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     }
     try {
       await this.api(`/api/note?path=${encodeURIComponent(file.path)}`, { method: 'DELETE' });
-      this.knownHashes.delete(file.path);
-    } catch {}
+      this.deleteMetaByPrefix(file.path);
+      await this.saveSettings();
+    } catch (err) {
+      new Notice(`删除同步失败「${file.path}」: ${err.message}`);
+    }
   }
 
   async onLocalRename(file, oldPath) {
@@ -839,10 +1522,10 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         method: 'POST',
         body: JSON.stringify({ fromPath: oldPath, toPath: file.path })
       });
-      if (this.knownHashes.has(oldPath)) {
-        this.knownHashes.set(file.path, this.knownHashes.get(oldPath));
-        this.knownHashes.delete(oldPath);
-      }
-    } catch {}
+      this.renameMetaByPrefix(oldPath, file.path);
+      await this.saveSettings();
+    } catch (err) {
+      new Notice(`移动/重命名同步失败: ${err.message}`);
+    }
   }
 };
