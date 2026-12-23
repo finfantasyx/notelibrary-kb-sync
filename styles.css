@@ -111,3 +111,24 @@
   font-size: 13px;
   line-height: 1.6;
 }
+
+.cskb-switch-warning {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  margin-bottom: 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.cskb-switch-row {
+  margin-bottom: 2px;
+}
+
+.cskb-switch-danger-text {
+  color: var(--text-error);
+  font-weight: 600;
+  font-size: 12.5px;
+}
