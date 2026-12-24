@@ -470,7 +470,7 @@ class HistoryModal extends Modal {
   constructor(plugin, initialScope, notePath, opts = {}) {
     super(plugin.app);
     this.plugin = plugin;
-    this.scope = initialScope === 'target' && notePath ? 'target' : (initialScope === 'note' && notePath ? 'note' : 'all');
+    this.historyScope = initialScope === 'target' && notePath ? 'target' : (initialScope === 'note' && notePath ? 'note' : 'all');
     this.notePath = notePath || '';
     this.includeDescendants = Boolean(opts.includeDescendants);
     this.conflict = opts.conflict || null;
@@ -507,12 +507,12 @@ class HistoryModal extends Modal {
         this.loadList();
       };
       this.btnAll.onclick = () => {
-        this.scope = 'all';
+        this.historyScope = 'all';
         this.loadList();
       };
       this.btnNote.onclick = () => {
         if (!this.notePath) return;
-        this.scope = this.includeDescendants ? 'target' : 'note';
+        this.historyScope = this.includeDescendants ? 'target' : 'note';
         this.loadList();
       };
 
@@ -576,11 +576,11 @@ class HistoryModal extends Modal {
   }
 
   async loadList() {
-    const isScoped = this.scope === 'note' || this.scope === 'target';
-    this.btnAll.classList.toggle('mod-cta', this.scope === 'all');
+    const isScoped = this.historyScope === 'note' || this.historyScope === 'target';
+    this.btnAll.classList.toggle('mod-cta', this.historyScope === 'all');
     this.btnNote.classList.toggle('mod-cta', isScoped);
     if (this.headingEl) {
-      this.headingEl.textContent = this.scope === 'all'
+      this.headingEl.textContent = this.historyScope === 'all'
         ? '📜 全库操作历史与回溯'
         : `📜 版本历史 — ${this.notePath}`;
     }
@@ -604,7 +604,7 @@ class HistoryModal extends Modal {
         }
       }
       const hideBackup = this.chkHideBackup.checked ? '1' : '0';
-      const url = this.scope === 'all'
+      const url = this.historyScope === 'all'
         ? `/api/history/all?hideBackup=${hideBackup}&limit=200`
         : `/api/history?path=${encodeURIComponent(this.notePath)}&hideBackup=${hideBackup}${this.includeDescendants ? '&includeDescendants=1' : ''}`;
       const data = await this.plugin.api(url);
@@ -623,7 +623,7 @@ class HistoryModal extends Modal {
         const conflictTag = v.conflictResolved === 'local' ? ' [冲突强制]' : '';
         item.createDiv({ text: `${revPrefix}${v.author} · ${actText}${kindSuffix}${conflictTag}`, attr: { style: 'font-weight:600;' } });
 
-        if (this.scope === 'all' || this.scope === 'target' || v.fromPath) {
+        if (this.historyScope === 'all' || this.historyScope === 'target' || v.fromPath) {
           const icon = v.kind === 'folder' ? '📁' : '📄';
           const pathTxt = v.fromPath ? `${v.fromPath} → ${v.path}` : v.path;
           item.createDiv({ text: `${icon} ${pathTxt}`, attr: { style: 'font-size:11px;word-break:break-all;margin-top:2px;' } });
