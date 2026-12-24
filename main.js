@@ -115,21 +115,134 @@ function getParentDir(relPath) {
   return idx === -1 ? '' : relPath.slice(0, idx);
 }
 
-function computeSimpleDiffLines(oldText, newText) {
-  const a = String(oldText || '').split('\n');
-  const b = String(newText || '').split('\n');
-  const out = [];
-  const maxLen = Math.max(a.length, b.length);
-  for (let i = 0; i < maxLen; i++) {
-    if (i >= a.length) out.push({ type: 'add', text: '+ ' + b[i] });
-    else if (i >= b.length) out.push({ type: 'del', text: '- ' + a[i] });
-    else if (a[i] === b[i]) out.push({ type: 'eq', text: '  ' + a[i] });
-    else {
-      out.push({ type: 'del', text: '- ' + a[i] });
-      out.push({ type: 'add', text: '+ ' + b[i] });
+const HISTORY_ACTION_META = {
+  create: { label: '新建', icon: '✚', cls: 'is-create' },
+  edit: { label: '编辑', icon: '✎', cls: 'is-edit' },
+  sync: { label: '同步', icon: '⇄', cls: 'is-sync' },
+  backup: { label: '备份', icon: '▣', cls: 'is-backup' },
+  restore: { label: '恢复', icon: '↺', cls: 'is-restore' },
+  delete: { label: '删除', icon: '✖', cls: 'is-delete' },
+  rename: { label: '重命名', icon: '➜', cls: 'is-move' },
+  move: { label: '移动', icon: '➜', cls: 'is-move' }
+};
+
+function formatHistoryDate(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function compareHistoryChrono(a, b) {
+  const ar = Number.isInteger(a.rev) ? a.rev : null;
+  const br = Number.isInteger(b.rev) ? b.rev : null;
+  if (ar !== null && br !== null && ar !== br) return ar - br;
+  return new Date(a.time).getTime() - new Date(b.time).getTime();
+}
+
+function isTextDiffableEntry(entry) {
+  if (!entry || entry.kind === 'folder') return false;
+  if (entry.action === 'delete' || entry.action === 'move' || entry.action === 'rename') return false;
+  return true;
+}
+
+function computeInlineDiffSegments(oldLine, newLine) {
+  let pre = 0;
+  const minLen = Math.min(oldLine.length, newLine.length);
+  while (pre < minLen && oldLine[pre] === newLine[pre]) pre++;
+  let oldEnd = oldLine.length;
+  let newEnd = newLine.length;
+  while (oldEnd > pre && newEnd > pre && oldLine[oldEnd - 1] === newLine[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+  }
+  return {
+    oldParts: [
+      { text: oldLine.slice(0, pre), hl: false },
+      { text: oldLine.slice(pre, oldEnd), hl: oldEnd > pre },
+      { text: oldLine.slice(oldEnd), hl: false }
+    ],
+    newParts: [
+      { text: newLine.slice(0, pre), hl: false },
+      { text: newLine.slice(pre, newEnd), hl: newEnd > pre },
+      { text: newLine.slice(newEnd), hl: false }
+    ]
+  };
+}
+
+function computeSvnDiff(oldText, newText) {
+  const a = String(oldText || '').replace(/\r\n/g, '\n').split('\n');
+  const b = String(newText || '').replace(/\r\n/g, '\n').split('\n');
+
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+  const ops = [];
+
+  for (let i = 0; i < prefix; i++) ops.push({ type: 'eq', oldNo: i + 1, newNo: i + 1, text: a[i] });
+
+  const m = midA.length;
+  const n = midB.length;
+  if (m === 0) {
+    for (let j = 0; j < n; j++) ops.push({ type: 'add', oldNo: null, newNo: prefix + j + 1, text: midB[j] });
+  } else if (n === 0) {
+    for (let i = 0; i < m; i++) ops.push({ type: 'del', oldNo: prefix + i + 1, newNo: null, text: midA[i] });
+  } else if (m * n <= 400000) {
+    const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        ops.push({ type: 'eq', oldNo: prefix + i + 1, newNo: prefix + j + 1, text: midA[i] });
+        i++; j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: 'del', oldNo: prefix + i + 1, newNo: null, text: midA[i] });
+        i++;
+      } else {
+        ops.push({ type: 'add', oldNo: null, newNo: prefix + j + 1, text: midB[j] });
+        j++;
+      }
+    }
+    while (i < m) { ops.push({ type: 'del', oldNo: prefix + i + 1, newNo: null, text: midA[i] }); i++; }
+    while (j < n) { ops.push({ type: 'add', oldNo: null, newNo: prefix + j + 1, text: midB[j] }); j++; }
+  } else {
+    for (let i = 0; i < m; i++) ops.push({ type: 'del', oldNo: prefix + i + 1, newNo: null, text: midA[i] });
+    for (let j = 0; j < n; j++) ops.push({ type: 'add', oldNo: null, newNo: prefix + j + 1, text: midB[j] });
+  }
+
+  for (let k = 0; k < suffix; k++) {
+    ops.push({ type: 'eq', oldNo: a.length - suffix + k + 1, newNo: b.length - suffix + k + 1, text: a[a.length - suffix + k] });
+  }
+
+  let added = 0;
+  let deleted = 0;
+  let idx = 0;
+  while (idx < ops.length) {
+    if (ops[idx].type === 'del') {
+      const delStart = idx;
+      while (idx < ops.length && ops[idx].type === 'del') { deleted++; idx++; }
+      const addStart = idx;
+      while (idx < ops.length && ops[idx].type === 'add') { added++; idx++; }
+      const pairs = Math.min(addStart - delStart, idx - addStart);
+      for (let p = 0; p < pairs; p++) {
+        const seg = computeInlineDiffSegments(ops[delStart + p].text, ops[addStart + p].text);
+        ops[delStart + p].parts = seg.oldParts;
+        ops[addStart + p].parts = seg.newParts;
+      }
+    } else {
+      if (ops[idx].type === 'add') added++;
+      idx++;
     }
   }
-  return out;
+  return { ops, added, deleted };
 }
 
 class ConflictModal extends Modal {
@@ -476,14 +589,19 @@ class HistoryModal extends Modal {
     this.conflict = opts.conflict || null;
     this.onConflictResolved = opts.onConflictResolved || null;
     this.activeItem = null;
-    this.viewMode = 'raw'; // 'raw' | 'diff'
+    this.viewMode = 'raw'; // 'raw' | 'prev' | 'pick' | 'diff'
+    this.allVersions = [];
+    this.compareVersions = [];
+    this.selectedCompareId = '';
+    this.fileVersionsCache = new Map();
+    this.contentCache = new Map();
   }
 
   onOpen() {
     try {
       if (this.modalEl && this.modalEl.style) {
-        this.modalEl.style.width = '880px';
-        this.modalEl.style.maxWidth = '92vw';
+        this.modalEl.style.width = '1120px';
+        this.modalEl.style.maxWidth = '96vw';
       }
       const { contentEl } = this;
       contentEl.empty();
@@ -504,6 +622,7 @@ class HistoryModal extends Modal {
       this.chkHideBackup.onchange = async () => {
         this.plugin.settings.hideBackupHistory = this.chkHideBackup.checked;
         await this.plugin.saveSettings();
+        this.fileVersionsCache.clear();
         this.loadList();
       };
       this.btnAll.onclick = () => {
@@ -535,7 +654,33 @@ class HistoryModal extends Modal {
       }
 
       const layout = contentEl.createDiv({ cls: 'cskb-history-layout' });
-      this.listEl = layout.createDiv({ cls: 'cskb-history-list' });
+      const leftPane = layout.createDiv({ cls: 'cskb-history-left' });
+
+      const filterBar = leftPane.createDiv({ cls: 'cskb-history-filter' });
+      this.filterInput = filterBar.createEl('input', {
+        type: 'search',
+        attr: { placeholder: '筛选：版本号 / 作者 / 操作 / 路径' }
+      });
+      const dateRow = filterBar.createDiv({ cls: 'cskb-history-daterow' });
+      const fromLbl = dateRow.createEl('label', { text: '起始 ' });
+      this.dateFromInput = fromLbl.createEl('input', { type: 'date' });
+      const toLbl = dateRow.createEl('label', { text: '结束 ' });
+      this.dateToInput = toLbl.createEl('input', { type: 'date' });
+      const btnReset = dateRow.createEl('button', { text: '重置', cls: 'cskb-issue-mini-btn' });
+
+      const rerender = () => this.renderTable();
+      this.filterInput.oninput = rerender;
+      this.dateFromInput.onchange = rerender;
+      this.dateToInput.onchange = rerender;
+      btnReset.onclick = () => {
+        this.filterInput.value = '';
+        this.dateFromInput.value = '';
+        this.dateToInput.value = '';
+        this.renderTable();
+      };
+
+      this.listEl = leftPane.createDiv({ cls: 'cskb-history-list' });
+      this.countBar = leftPane.createDiv({ text: '共 0 条', cls: 'cskb-history-count' });
 
       const pane = layout.createDiv({ cls: 'cskb-history-pane' });
       const bar = pane.createDiv({ cls: 'cskb-pane-bar' });
@@ -543,23 +688,34 @@ class HistoryModal extends Modal {
 
       const paneBtns = bar.createDiv({ cls: 'cskb-controls' });
       this.btnRaw = paneBtns.createEl('button', { text: '原文' });
-      this.btnDiff = paneBtns.createEl('button', { text: '与当前对比' });
+      this.btnPrev = paneBtns.createEl('button', { text: '对比上一版' });
+      this.btnPick = paneBtns.createEl('button', { text: '对比选定版' });
+      this.compareSelect = paneBtns.createEl('select', { cls: 'cskb-compare-select' });
+      this.btnDiff = paneBtns.createEl('button', { text: '对比当前版' });
       this.btnRestore = paneBtns.createEl('button', { text: '恢复此版本', cls: 'mod-cta' });
       this.btnRaw.style.display = 'none';
+      this.btnPrev.style.display = 'none';
+      this.btnPick.style.display = 'none';
+      this.compareSelect.style.display = 'none';
       this.btnDiff.style.display = 'none';
       this.btnRestore.style.display = 'none';
 
-      this.btnRaw.onclick = () => {
-        this.viewMode = 'raw';
-        this.renderPane();
-      };
-      this.btnDiff.onclick = () => {
-        this.viewMode = 'diff';
+      this.btnRaw.onclick = () => { this.viewMode = 'raw'; this.renderPane(); };
+      this.btnPrev.onclick = () => { this.viewMode = 'prev'; this.renderPane(); };
+      this.btnPick.onclick = () => { this.viewMode = 'pick'; this.renderPane(); };
+      this.btnDiff.onclick = () => { this.viewMode = 'diff'; this.renderPane(); };
+      this.compareSelect.onchange = () => {
+        this.selectedCompareId = this.compareSelect.value;
+        this.viewMode = 'pick';
         this.renderPane();
       };
       this.btnRestore.onclick = () => this.doRestore();
 
+      this.diffSummaryEl = pane.createDiv({ cls: 'cskb-diff-summary' });
+      this.diffSummaryEl.style.display = 'none';
       this.contentPre = pane.createEl('pre', { cls: 'cskb-pane-content' });
+      this.diffViewEl = pane.createDiv({ cls: 'cskb-svn-diff' });
+      this.diffViewEl.style.display = 'none';
       this.loadList();
     } catch (err) {
       console.error('HistoryModal open error:', err);
@@ -575,6 +731,160 @@ class HistoryModal extends Modal {
     return '恢复到此版本';
   }
 
+  async fetchDetailCached(id) {
+    if (this.contentCache.has(id)) return this.contentCache.get(id);
+    const detail = await this.plugin.api(`/api/history/content?id=${encodeURIComponent(id)}`);
+    this.contentCache.set(id, detail);
+    return detail;
+  }
+
+  async fetchComparableVersions(filePath) {
+    if (!filePath) return [];
+    const hideBackup = this.chkHideBackup && this.chkHideBackup.checked ? '1' : '0';
+    const key = `${hideBackup}:${filePath}`;
+    if (this.fileVersionsCache.has(key)) return this.fileVersionsCache.get(key);
+    let list = [];
+    if (this.historyScope === 'note' && filePath === this.notePath) {
+      list = this.allVersions.slice();
+    } else {
+      const data = await this.plugin.api(`/api/history?path=${encodeURIComponent(filePath)}&hideBackup=${hideBackup}`);
+      list = data.versions || [];
+    }
+    const filtered = list.filter(v => v.path === filePath && isTextDiffableEntry(v));
+    this.fileVersionsCache.set(key, filtered);
+    return filtered;
+  }
+
+  getPreviousVersion(entry, versions) {
+    if (!entry || !Array.isArray(versions)) return null;
+    const sorted = versions.filter(v => v.id !== entry.id).sort((a, b) => compareHistoryChrono(b, a));
+    for (const v of sorted) {
+      if (compareHistoryChrono(v, entry) < 0) return v;
+    }
+    return null;
+  }
+
+  updateCompareSelect(entry) {
+    this.compareSelect.empty();
+    const candidates = this.compareVersions.filter(v => v.id !== entry.id);
+    if (candidates.length === 0) {
+      this.compareSelect.createEl('option', { value: '', text: '（无其他可对比版本）' });
+      this.selectedCompareId = '';
+      return;
+    }
+    for (const v of candidates) {
+      const revTxt = Number.isInteger(v.rev) ? `#${v.rev}` : '无版本';
+      const op = HISTORY_ACTION_META[v.action] || { label: v.action || '操作' };
+      this.compareSelect.createEl('option', {
+        value: v.id,
+        text: `${revTxt} · ${formatHistoryDate(v.time)} · ${v.author || 'system'} (${op.label})`
+      });
+    }
+    if (!candidates.some(v => v.id === this.selectedCompareId)) {
+      const prev = this.getPreviousVersion(entry, this.compareVersions);
+      this.selectedCompareId = prev ? prev.id : candidates[0].id;
+    }
+    this.compareSelect.value = this.selectedCompareId;
+  }
+
+  getFilteredVersions() {
+    const kw = String((this.filterInput && this.filterInput.value) || '').trim().toLowerCase();
+    const revExactMatch = kw.match(/^#(\d+)$/);
+    const dFrom = this.dateFromInput && this.dateFromInput.value;
+    const dTo = this.dateToInput && this.dateToInput.value;
+    const fromMs = dFrom ? new Date(`${dFrom}T00:00:00`).getTime() : null;
+    const toMs = dTo ? new Date(`${dTo}T23:59:59.999`).getTime() : null;
+
+    return this.allVersions.filter(v => {
+      const t = new Date(v.time).getTime();
+      if (fromMs !== null && !Number.isNaN(fromMs) && t < fromMs) return false;
+      if (toMs !== null && !Number.isNaN(toMs) && t > toMs) return false;
+      if (!kw) return true;
+      if (revExactMatch) {
+        return Number.isInteger(v.rev) && String(v.rev) === revExactMatch[1];
+      }
+      const op = (HISTORY_ACTION_META[v.action] && HISTORY_ACTION_META[v.action].label) || v.action || '';
+      const revStr = Number.isInteger(v.rev) ? `#${v.rev} ${v.rev}` : '';
+      const hay = `${revStr} ${v.author || ''} ${op} ${v.path || ''} ${v.fromPath || ''} ${formatHistoryDate(v.time)} ${formatSourceLabel(v.source)}`.toLowerCase();
+      return hay.includes(kw);
+    });
+  }
+
+  renderTable() {
+    const filtered = this.getFilteredVersions();
+    if (this.countBar) this.countBar.textContent = `显示 ${filtered.length} / ${this.allVersions.length} 条`;
+    this.listEl.empty();
+    if (filtered.length === 0) {
+      this.listEl.createDiv({ text: '暂无符合筛选条件的历史记录。', cls: 'cskb-muted', attr: { style: 'padding:12px;' } });
+      return;
+    }
+
+    const showPath = this.historyScope === 'all' || this.historyScope === 'target' || filtered.some(v => v.fromPath);
+    const table = this.listEl.createEl('table', { cls: 'cskb-history-table' });
+    const thead = table.createEl('thead');
+    const hRow = thead.createEl('tr');
+    hRow.createEl('th', { text: '版本', cls: 'col-rev' });
+    hRow.createEl('th', { text: '操作', cls: 'col-op' });
+    hRow.createEl('th', { text: '作者', cls: 'col-author' });
+    hRow.createEl('th', { text: '日期', cls: 'col-date' });
+    if (showPath) hRow.createEl('th', { text: '路径', cls: 'col-path' });
+
+    const tbody = table.createEl('tbody');
+    const activeId = this.activeItem && this.activeItem.entry ? this.activeItem.entry.id : null;
+
+    for (const v of filtered) {
+      const tr = tbody.createEl('tr');
+      if (v.id === activeId) tr.classList.add('is-active');
+      const op = HISTORY_ACTION_META[v.action] || { label: v.action || '操作', icon: '•', cls: 'is-backup' };
+      const revTxt = Number.isInteger(v.rev) ? String(v.rev) : '-';
+      const dateTxt = formatHistoryDate(v.time);
+      const conflictMark = v.conflictResolved === 'local' ? ' ⚡' : '';
+
+      tr.createEl('td', {
+        text: revTxt,
+        cls: 'col-rev',
+        attr: { title: Number.isInteger(v.rev) ? `#${v.rev}` : '无版本号' }
+      });
+      const tdOp = tr.createEl('td', {
+        cls: 'col-op',
+        attr: { title: `${op.label}${v.kind === 'folder' ? '文件夹' : ''}${conflictMark ? '（冲突强制）' : ''}` }
+      });
+      tdOp.createSpan({ text: `${op.icon} ${op.label}`, cls: `cskb-op-badge ${op.cls}` });
+      if (conflictMark) tdOp.createSpan({ text: conflictMark });
+
+      tr.createEl('td', { text: v.author || '', cls: 'col-author', attr: { title: v.author || '' } });
+      tr.createEl('td', { text: dateTxt, cls: 'col-date', attr: { title: `${dateTxt} (${formatSourceLabel(v.source)})` } });
+      if (showPath) {
+        const pathTxt = v.fromPath ? `${v.fromPath} → ${v.path}` : (v.path || '');
+        tr.createEl('td', {
+          text: `${v.kind === 'folder' ? '📁 ' : ''}${pathTxt}`,
+          cls: 'col-path',
+          attr: { title: pathTxt }
+        });
+      }
+
+      tr.onclick = async () => {
+        tbody.querySelectorAll('tr').forEach(el => el.classList.remove('is-active'));
+        tr.classList.add('is-active');
+        try {
+          const detail = await this.fetchDetailCached(v.id);
+          this.activeItem = detail;
+          const revPrefix = Number.isInteger(v.rev) ? `#${v.rev} · ` : '';
+          this.metaEl.textContent = `${revPrefix}${v.author} · ${dateTxt} (${formatSourceLabel(v.source)})${v.size != null ? ` (${v.size} 字节)` : ''}`;
+          if (!detail.isStructural && !detail.isBinary) {
+            this.compareVersions = await this.fetchComparableVersions(v.path);
+            this.updateCompareSelect(v);
+          } else {
+            this.compareVersions = [];
+          }
+          this.renderPane();
+        } catch (err) {
+          new Notice('读取历史详情失败: ' + err.message);
+        }
+      };
+    }
+  }
+
   async loadList() {
     const isScoped = this.historyScope === 'note' || this.historyScope === 'target';
     this.btnAll.classList.toggle('mod-cta', this.historyScope === 'all');
@@ -588,11 +898,20 @@ class HistoryModal extends Modal {
     this.listEl.empty();
     this.listEl.createDiv({ text: '加载中...', cls: 'cskb-muted', attr: { style: 'padding:12px;' } });
     this.contentPre.textContent = '';
+    this.contentPre.style.display = '';
+    this.diffViewEl.style.display = 'none';
+    this.diffSummaryEl.style.display = 'none';
     this.metaEl.textContent = '请选择左侧一条历史记录';
     this.btnRaw.style.display = 'none';
+    this.btnPrev.style.display = 'none';
+    this.btnPick.style.display = 'none';
+    this.compareSelect.style.display = 'none';
     this.btnDiff.style.display = 'none';
     this.btnRestore.style.display = 'none';
     this.activeItem = null;
+    this.allVersions = [];
+    this.compareVersions = [];
+    this.selectedCompareId = '';
 
     try {
       if (!this.plugin.user && !this.plugin.isServerSwitchPending()) {
@@ -605,63 +924,71 @@ class HistoryModal extends Modal {
       }
       const hideBackup = this.chkHideBackup.checked ? '1' : '0';
       const url = this.historyScope === 'all'
-        ? `/api/history/all?hideBackup=${hideBackup}&limit=200`
+        ? `/api/history/all?hideBackup=${hideBackup}&limit=300`
         : `/api/history?path=${encodeURIComponent(this.notePath)}&hideBackup=${hideBackup}${this.includeDescendants ? '&includeDescendants=1' : ''}`;
       const data = await this.plugin.api(url);
-      this.listEl.empty();
-      const versions = data.versions || [];
-      if (versions.length === 0) {
-        this.listEl.createDiv({ text: '暂无符合条件的历史记录。', cls: 'cskb-muted', attr: { style: 'padding:12px;' } });
-        return;
-      }
-
-      for (const v of versions) {
-        const item = this.listEl.createDiv({ cls: 'cskb-history-item' });
-        const actText = ACTION_LABELS[v.action] || v.action;
-        const kindSuffix = v.kind === 'folder' ? '文件夹' : '';
-        const revPrefix = Number.isInteger(v.rev) ? `#${v.rev} · ` : '';
-        const conflictTag = v.conflictResolved === 'local' ? ' [冲突强制]' : '';
-        item.createDiv({ text: `${revPrefix}${v.author} · ${actText}${kindSuffix}${conflictTag}`, attr: { style: 'font-weight:600;' } });
-
-        if (this.historyScope === 'all' || this.historyScope === 'target' || v.fromPath) {
-          const icon = v.kind === 'folder' ? '📁' : '📄';
-          const pathTxt = v.fromPath ? `${v.fromPath} → ${v.path}` : v.path;
-          item.createDiv({ text: `${icon} ${pathTxt}`, attr: { style: 'font-size:11px;word-break:break-all;margin-top:2px;' } });
-        }
-
-        const timeStr = new Date(v.time).toLocaleString('zh-CN', { hour12: false });
-        const extra = v.kind === 'folder' && v.fileCount != null ? ` · 含${v.fileCount}个文件` : '';
-        item.createDiv({ text: `${timeStr} (${formatSourceLabel(v.source)}${extra})`, cls: 'cskb-muted', attr: { style: 'margin-top:2px;' } });
-
-        item.onclick = async () => {
-          this.listEl.querySelectorAll('.cskb-history-item').forEach(el => el.classList.remove('is-active'));
-          item.classList.add('is-active');
-          try {
-            const detail = await this.plugin.api(`/api/history/content?id=${encodeURIComponent(v.id)}`);
-            this.activeItem = detail;
-            this.metaEl.textContent = `${revPrefix}${v.author} 于 ${timeStr}${v.size != null ? ` (${v.size} 字节)` : ''}`;
-            this.renderPane();
-          } catch (err) {
-            new Notice('读取历史详情失败: ' + err.message);
-          }
-        };
-      }
+      this.allVersions = data.versions || [];
+      this.renderTable();
     } catch (err) {
       this.listEl.empty();
       this.listEl.createDiv({ text: '加载失败: ' + err.message, cls: 'cskb-muted', attr: { style: 'padding:12px;' } });
     }
   }
 
+  renderSvnDiff(oldText, newText, oldLabel, newLabel) {
+    const { ops, added, deleted } = computeSvnDiff(oldText, newText);
+    this.diffSummaryEl.empty();
+    const labelSpan = this.diffSummaryEl.createSpan();
+    labelSpan.createSpan({ text: '基准：' });
+    labelSpan.createEl('strong', { text: oldLabel });
+    labelSpan.createSpan({ text: ' → 新版：' });
+    labelSpan.createEl('strong', { text: newLabel });
+    const statSpan = this.diffSummaryEl.createSpan({ cls: 'cskb-controls' });
+    statSpan.createSpan({ text: `+${added} 新增`, cls: 'cskb-diff-stat-add' });
+    statSpan.createSpan({ text: `-${deleted} 删除`, cls: 'cskb-diff-stat-del' });
+    this.diffSummaryEl.style.display = 'flex';
+
+    this.diffViewEl.empty();
+    for (const r of ops) {
+      const rowCls = r.type === 'add' ? 'cskb-svn-row is-add' : (r.type === 'del' ? 'cskb-svn-row is-del' : 'cskb-svn-row');
+      const row = this.diffViewEl.createDiv({ cls: rowCls });
+      row.createSpan({ text: r.oldNo != null ? String(r.oldNo) : '', cls: 'cskb-svn-ln' });
+      row.createSpan({ text: r.newNo != null ? String(r.newNo) : '', cls: 'cskb-svn-ln' });
+      row.createSpan({ text: r.type === 'add' ? '+' : (r.type === 'del' ? '-' : ' '), cls: 'cskb-svn-sign' });
+      const code = row.createSpan({ cls: 'cskb-svn-code' });
+      if (r.parts) {
+        const hlCls = r.type === 'add' ? 'cskb-inline-add' : 'cskb-inline-del';
+        for (const p of r.parts) {
+          if (!p.text) continue;
+          if (p.hl) code.createSpan({ text: p.text, cls: hlCls });
+          else code.createSpan({ text: p.text });
+        }
+      } else {
+        code.textContent = r.text;
+      }
+    }
+    this.contentPre.style.display = 'none';
+    this.diffViewEl.style.display = '';
+  }
+
   async renderPane() {
     if (!this.activeItem) return;
     const entry = this.activeItem.entry || {};
-    const isMd = !this.activeItem.isStructural && !this.activeItem.isBinary && (entry.path || '').toLowerCase().endsWith('.md');
+    const isText = !this.activeItem.isStructural && !this.activeItem.isBinary;
+    const isMd = isText && (entry.path || '').toLowerCase().endsWith('.md');
+
+    if (!isText) this.viewMode = 'raw';
+    else if (!isMd && this.viewMode === 'diff') this.viewMode = 'raw';
 
     this.btnRaw.style.display = '';
+    this.btnPrev.style.display = isText ? '' : 'none';
+    this.btnPick.style.display = isText ? '' : 'none';
+    this.compareSelect.style.display = (isText && this.viewMode === 'pick') ? '' : 'none';
     this.btnDiff.style.display = isMd ? '' : 'none';
-    if (!isMd && this.viewMode === 'diff') this.viewMode = 'raw';
 
     this.btnRaw.classList.toggle('mod-cta', this.viewMode === 'raw');
+    this.btnPrev.classList.toggle('mod-cta', this.viewMode === 'prev');
+    this.btnPick.classList.toggle('mod-cta', this.viewMode === 'pick');
     this.btnDiff.classList.toggle('mod-cta', this.viewMode === 'diff');
 
     if (this.plugin.canWritePath(entry.path) && (!entry.fromPath || this.plugin.canWritePath(entry.fromPath))) {
@@ -671,18 +998,52 @@ class HistoryModal extends Modal {
       this.btnRestore.style.display = 'none';
     }
 
+    this.diffSummaryEl.style.display = 'none';
+    this.diffViewEl.style.display = 'none';
+    this.contentPre.style.display = '';
     this.contentPre.empty();
+
     if (this.viewMode === 'raw') {
       this.contentPre.textContent = this.activeItem.content || '';
-    } else {
+      return;
+    }
+
+    if (this.viewMode === 'diff') {
       const f = this.app.vault.getAbstractFileByPath(entry.path);
       const localText = f instanceof TFile ? await this.app.vault.read(f) : '';
-      const lines = computeSimpleDiffLines(this.activeItem.content || '', localText);
-      for (const ln of lines) {
-        const span = this.contentPre.createSpan({ text: ln.text + '\n' });
-        if (ln.type === 'add') span.classList.add('cskb-diff-add');
-        if (ln.type === 'del') span.classList.add('cskb-diff-del');
+      const oldLabel = `${Number.isInteger(entry.rev) ? '#' + entry.rev : '历史'} (${formatHistoryDate(entry.time)})`;
+      this.renderSvnDiff(this.activeItem.content || '', localText, oldLabel, '本地当前文件');
+      return;
+    }
+
+    const targetVer = this.viewMode === 'prev'
+      ? this.getPreviousVersion(entry, this.compareVersions)
+      : this.compareVersions.find(v => v.id === this.selectedCompareId);
+
+    if (!targetVer) {
+      this.contentPre.textContent = this.viewMode === 'prev'
+        ? 'ℹ️ 当前已是该文件可查到的首个版本，没有更早的上一版本可供对比。'
+        : 'ℹ️ 请先在上方下拉框中选择一个要对比的版本号。';
+      return;
+    }
+
+    this.contentPre.textContent = '正在加载对比版本...';
+    try {
+      const detail = await this.fetchDetailCached(targetVer.id);
+      if (detail.isStructural || detail.isBinary) {
+        this.contentPre.textContent = 'ℹ️ 所选对比版本不是文本内容，无法执行文本差异对比。';
+        return;
       }
+      const targetIsOlder = compareHistoryChrono(targetVer, entry) <= 0;
+      const oldEntry = targetIsOlder ? targetVer : entry;
+      const newEntry = targetIsOlder ? entry : targetVer;
+      const oldText = targetIsOlder ? (detail.content || '') : (this.activeItem.content || '');
+      const newText = targetIsOlder ? (this.activeItem.content || '') : (detail.content || '');
+      const oldLabel = `${Number.isInteger(oldEntry.rev) ? '#' + oldEntry.rev : '旧版'} (${formatHistoryDate(oldEntry.time)} · ${oldEntry.author || 'system'})`;
+      const newLabel = `${Number.isInteger(newEntry.rev) ? '#' + newEntry.rev : '新版'} (${formatHistoryDate(newEntry.time)} · ${newEntry.author || 'system'})`;
+      this.renderSvnDiff(oldText, newText, oldLabel, newLabel);
+    } catch (err) {
+      this.contentPre.textContent = '加载对比版本失败: ' + err.message;
     }
   }
 
