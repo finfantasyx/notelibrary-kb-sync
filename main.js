@@ -595,16 +595,21 @@ class HistoryModal extends Modal {
     this.selectedCompareId = '';
     this.fileVersionsCache = new Map();
     this.contentCache = new Map();
+    this.isMaximized = false;
+    this.isListCollapsed = false;
+    this.cleanupResize = null;
   }
 
   onOpen() {
     try {
-      if (this.modalEl && this.modalEl.style) {
-        this.modalEl.style.width = '1120px';
-        this.modalEl.style.maxWidth = '96vw';
+      if (this.modalEl && this.modalEl.classList) {
+        this.modalEl.classList.add('cskb-history-modal');
       }
       const { contentEl } = this;
       contentEl.empty();
+      if (contentEl.classList) {
+        contentEl.classList.add('cskb-history-content');
+      }
 
       const header = contentEl.createDiv({ cls: 'cskb-modal-header' });
       this.headingEl = header.createEl('h3', { text: '📜 历史记录与版本回溯', attr: { style: 'margin:0;' } });
@@ -618,6 +623,47 @@ class HistoryModal extends Modal {
       this.chkHideBackup = hideLabel.createEl('input', { type: 'checkbox' });
       this.chkHideBackup.checked = !!this.plugin.settings.hideBackupHistory;
       hideLabel.createSpan({ text: '隐藏备份记录' });
+
+      this.btnToggleList = controls.createEl('button', {
+        text: '◀ 收起列表',
+        attr: { title: '收起或展开左侧版本列表，扩大对比区域' }
+      });
+      this.btnMaximize = controls.createEl('button', {
+        text: '⛶ 最大化',
+        attr: { title: '最大化 / 还原历史回溯窗口' }
+      });
+
+      this.btnToggleList.onclick = () => {
+        this.isListCollapsed = !this.isListCollapsed;
+        if (this.leftPane && this.leftPane.classList) {
+          this.leftPane.classList.toggle('is-collapsed', this.isListCollapsed);
+        }
+        if (this.resizerEl) {
+          this.resizerEl.style.display = this.isListCollapsed ? 'none' : '';
+        }
+        this.btnToggleList.textContent = this.isListCollapsed ? '▶ 展开列表' : '◀ 收起列表';
+      };
+
+      this.btnMaximize.onclick = () => {
+        this.isMaximized = !this.isMaximized;
+        if (this.modalEl) {
+          if (this.isMaximized) {
+            this.savedSize = {
+              width: this.modalEl.style.width || '',
+              height: this.modalEl.style.height || ''
+            };
+            this.modalEl.style.width = '';
+            this.modalEl.style.height = '';
+          } else if (this.savedSize) {
+            this.modalEl.style.width = this.savedSize.width;
+            this.modalEl.style.height = this.savedSize.height;
+          }
+          if (this.modalEl.classList) {
+            this.modalEl.classList.toggle('is-maximized', this.isMaximized);
+          }
+        }
+        this.btnMaximize.textContent = this.isMaximized ? '🗗 还原' : '⛶ 最大化';
+      };
 
       this.chkHideBackup.onchange = async () => {
         this.plugin.settings.hideBackupHistory = this.chkHideBackup.checked;
@@ -655,6 +701,7 @@ class HistoryModal extends Modal {
 
       const layout = contentEl.createDiv({ cls: 'cskb-history-layout' });
       const leftPane = layout.createDiv({ cls: 'cskb-history-left' });
+      this.leftPane = leftPane;
 
       const filterBar = leftPane.createDiv({ cls: 'cskb-history-filter' });
       this.filterInput = filterBar.createEl('input', {
@@ -682,6 +729,44 @@ class HistoryModal extends Modal {
       this.listEl = leftPane.createDiv({ cls: 'cskb-history-list' });
       this.countBar = leftPane.createDiv({ text: '共 0 条', cls: 'cskb-history-count' });
 
+      const resizerEl = layout.createDiv({ cls: 'cskb-history-resizer', attr: { title: '拖动调整左侧列表与右侧对比区宽度' } });
+      this.resizerEl = resizerEl;
+      if (typeof resizerEl.addEventListener === 'function' && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        let dragging = false;
+        let startX = 0;
+        let startW = 370;
+        const onMove = ev => {
+          if (!dragging) return;
+          const totalW = layout.getBoundingClientRect ? layout.getBoundingClientRect().width : 1000;
+          const minW = 220;
+          const maxW = Math.max(minW, Math.floor(totalW * 0.68));
+          const nextW = Math.min(maxW, Math.max(minW, startW + (ev.clientX - startX)));
+          leftPane.style.width = `${nextW}px`;
+        };
+        const onUp = () => {
+          if (!dragging) return;
+          dragging = false;
+          if (resizerEl.classList) resizerEl.classList.remove('is-dragging');
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+        };
+        const onDown = ev => {
+          dragging = true;
+          startX = ev.clientX;
+          startW = leftPane.getBoundingClientRect ? leftPane.getBoundingClientRect().width : 370;
+          if (resizerEl.classList) resizerEl.classList.add('is-dragging');
+          if (ev.preventDefault) ev.preventDefault();
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        };
+        resizerEl.addEventListener('pointerdown', onDown);
+        this.cleanupResize = () => {
+          resizerEl.removeEventListener('pointerdown', onDown);
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+        };
+      }
+
       const pane = layout.createDiv({ cls: 'cskb-history-pane' });
       const bar = pane.createDiv({ cls: 'cskb-pane-bar' });
       this.metaEl = bar.createSpan({ text: '请选择左侧一条历史记录', cls: 'cskb-muted' });
@@ -692,6 +777,15 @@ class HistoryModal extends Modal {
       this.btnPick = paneBtns.createEl('button', { text: '对比选定版' });
       this.compareSelect = paneBtns.createEl('select', { cls: 'cskb-compare-select' });
       this.btnDiff = paneBtns.createEl('button', { text: '对比当前版' });
+      const wrapLabel = paneBtns.createEl('label', { cls: 'cskb-controls', attr: { style: 'font-size:12px;cursor:pointer;' } });
+      this.chkWrap = wrapLabel.createEl('input', { type: 'checkbox' });
+      this.chkWrap.checked = false;
+      wrapLabel.createSpan({ text: '自动换行' });
+      this.chkWrap.onchange = () => {
+        const on = !!this.chkWrap.checked;
+        if (this.diffViewEl && this.diffViewEl.classList) this.diffViewEl.classList.toggle('is-wrap', on);
+        if (this.contentPre && this.contentPre.classList) this.contentPre.classList.toggle('is-wrap', on);
+      };
       this.btnRestore = paneBtns.createEl('button', { text: '恢复此版本', cls: 'mod-cta' });
       this.btnRaw.style.display = 'none';
       this.btnPrev.style.display = 'none';
@@ -720,6 +814,16 @@ class HistoryModal extends Modal {
     } catch (err) {
       console.error('HistoryModal open error:', err);
       new Notice('打开历史记录窗口失败: ' + err.message);
+    }
+  }
+
+  onClose() {
+    if (typeof this.cleanupResize === 'function') {
+      try { this.cleanupResize(); } catch {}
+      this.cleanupResize = null;
+    }
+    if (this.modalEl && this.modalEl.classList) {
+      this.modalEl.classList.remove('cskb-history-modal', 'is-maximized');
     }
   }
 

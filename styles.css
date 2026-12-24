@@ -16,22 +16,83 @@
   flex-wrap: wrap;
 }
 
+.modal.cskb-history-modal {
+  width: min(1320px, 94vw);
+  max-width: 98vw;
+  height: 84vh;
+  max-height: 96vh;
+  min-width: 680px;
+  min-height: 420px;
+  resize: both;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.modal.cskb-history-modal.is-maximized {
+  width: 98vw !important;
+  max-width: 98vw !important;
+  height: 96vh !important;
+  max-height: 96vh !important;
+  resize: none;
+}
+
+.cskb-history-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .cskb-history-layout {
   display: flex;
-  gap: 12px;
-  height: 520px;
-  min-height: 360px;
+  gap: 0;
+  flex: 1;
+  min-height: 0;
 }
 
 .cskb-history-left {
-  width: 420px;
-  min-width: 320px;
+  width: 370px;
+  min-width: 220px;
+  max-width: 68%;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   border: 1px solid var(--background-modifier-border);
   border-radius: 6px;
   overflow: hidden;
   background: var(--background-primary);
+}
+
+.cskb-history-left.is-collapsed {
+  display: none;
+}
+
+.cskb-history-resizer {
+  width: 8px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  position: relative;
+  touch-action: none;
+}
+
+.cskb-history-resizer::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 2px;
+  height: 36px;
+  border-radius: 2px;
+  background: var(--background-modifier-border);
+}
+
+.cskb-history-resizer:hover::after,
+.cskb-history-resizer.is-dragging::after {
+  background: var(--interactive-accent);
+  width: 3px;
 }
 
 .cskb-history-filter {
@@ -252,6 +313,21 @@
   white-space: pre;
 }
 
+.cskb-svn-diff.is-wrap .cskb-svn-row {
+  grid-template-columns: 42px 42px 18px minmax(0, 1fr);
+  min-width: 0;
+}
+
+.cskb-svn-diff.is-wrap .cskb-svn-code {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cskb-pane-content.is-wrap {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .cskb-svn-row.is-add {
   background: rgba(46, 160, 67, 0.16);
 }
@@ -273,14 +349,26 @@
 }
 
 @media (max-width: 768px) {
+  .modal.cskb-history-modal {
+    width: 96vw;
+    height: 88vh;
+    min-width: 0;
+    min-height: 0;
+    resize: none;
+  }
   .cskb-history-layout {
     flex-direction: column;
-    height: 70vh;
+    height: auto;
+    gap: 8px;
   }
   .cskb-history-left {
-    width: 100%;
+    width: 100% !important;
     min-width: 0;
+    max-width: none;
     max-height: 220px;
+  }
+  .cskb-history-resizer {
+    display: none;
   }
 }
 
