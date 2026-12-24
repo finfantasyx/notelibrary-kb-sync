@@ -132,3 +132,75 @@
   font-weight: 600;
   font-size: 12.5px;
 }
+
+.cskb-issue-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.cskb-issue-list {
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 6px;
+}
+
+.cskb-issue-row {
+  padding: 8px 10px;
+  border-radius: 5px;
+  margin-bottom: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-size: 12px;
+}
+
+.cskb-issue-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cskb-issue-path {
+  font-weight: 600;
+  word-break: break-all;
+  flex: 1;
+  min-width: 140px;
+}
+
+.cskb-issue-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.cskb-issue-badge.is-conflict {
+  background: rgba(245, 158, 11, 0.22);
+  color: #f59e0b;
+}
+
+.cskb-issue-badge.is-failure {
+  background: rgba(248, 81, 73, 0.22);
+  color: #f85149;
+}
+
+.cskb-issue-reason {
+  margin-left: 24px;
+  margin-top: 4px;
+  color: var(--text-error);
+  word-break: break-word;
+}
+
+.cskb-issue-mini-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  height: auto;
+}

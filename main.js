@@ -1,6 +1,6 @@
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Modal, Notice, TFile, TFolder, requestUrl } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Modal, Notice, TFile, TFolder, Platform, requestUrl } = require('obsidian');
 
 const DEFAULT_SETTINGS = {
   portalUrl: 'http://localhost:3456',
@@ -14,8 +14,51 @@ const DEFAULT_SETTINGS = {
   syncIntervalSec: 60,
   autoPushChanges: true,
   hideBackupHistory: true,
+  lastSyncRev: null,
+  pendingConflicts: {},
+  pendingFailures: {},
   syncedMeta: {}
 };
+
+const SOURCE_LABELS = {
+  web: 'Web',
+  webdav: 'WebDAV',
+  obsidian: 'Obsidian',
+  'obsidian-mobile': 'Obsidian 手机端',
+  'obsidian-desktop': 'Obsidian 桌面端'
+};
+
+function getClientSource() {
+  try {
+    if (typeof Platform !== 'undefined' && Platform && Platform.isMobile) return 'obsidian-mobile';
+  } catch {}
+  return 'obsidian-desktop';
+}
+
+function formatSourceLabel(src) {
+  return SOURCE_LABELS[src] || (String(src || '').startsWith('obsidian') ? 'Obsidian' : 'Web');
+}
+
+function formatHistorySummary(entry) {
+  if (!entry) return '无匹配历史记录';
+  const revTxt = Number.isInteger(entry.rev) ? `#${entry.rev} ` : '';
+  const actTxt = ACTION_LABELS[entry.action] || entry.action;
+  const kindTxt = entry.kind === 'folder' ? '文件夹' : '';
+  const timeTxt = entry.time ? new Date(entry.time).toLocaleString('zh-CN', { hour12: false }) : '';
+  const pathTxt = entry.fromPath ? `${entry.fromPath} → ${entry.path}` : entry.path;
+  return `${revTxt}${entry.author || 'system'} · ${actTxt}${kindTxt}「${pathTxt}」· ${timeTxt} (${formatSourceLabel(entry.source)})`;
+}
+
+function getAncestorPaths(relPath) {
+  const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!clean) return [];
+  const parts = clean.split('/').filter(Boolean);
+  const out = [];
+  for (let i = 1; i < parts.length; i++) {
+    out.push(parts.slice(0, i).join('/'));
+  }
+  return out;
+}
 
 const SCOPE_LABELS = {
   all: '全部有权限目录',
@@ -90,40 +133,268 @@ function computeSimpleDiffLines(oldText, newText) {
 }
 
 class ConflictModal extends Modal {
-  constructor(app, notePath, serverContent, onResolve) {
-    super(app);
-    this.notePath = notePath;
-    this.serverContent = serverContent;
-    this.onResolve = onResolve;
+  constructor(plugin, conflict, onDone) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.conflict = conflict;
+    this.onDone = onDone;
   }
 
   onOpen() {
+    this.modalEl.style.maxWidth = '92vw';
+    this.modalEl.style.width = '680px';
     const { contentEl } = this;
     contentEl.empty();
-    contentEl.createEl('h3', { text: '⚠️ 版本冲突检测' });
+
+    const c = this.conflict || {};
+    const cType = c.conflictType || 'target_modified';
+    const targetPath = c.targetPath || c.conflictPath || '';
+    const conflictPath = c.conflictPath || targetPath;
+    const isFolderConflict = cType === 'parent_deleted' || cType === 'parent_moved' || cType === 'folder_modified' || (c.serverEntry && c.serverEntry.kind === 'folder');
+    const localPaths = Array.isArray(c.localPaths) && c.localPaths.length > 0 ? c.localPaths : [targetPath];
+
+    contentEl.createEl('h3', { text: '⚠️ 检测到版本冲突' });
     contentEl.createEl('p', {
-      text: `笔记「${this.notePath}」在服务器端已被其他人修改，请选择处理方式：`
+      text: c.message || `路径「${conflictPath}」在服务器日志中有更新，请结合版本历史决定处理方式：`
     });
 
-    const preview = contentEl.createEl('pre', { cls: 'cskb-pane-content' });
-    preview.style.maxHeight = '220px';
-    preview.style.border = '1px solid var(--background-modifier-border)';
-    preview.style.marginBottom = '12px';
-    preview.textContent = this.serverContent;
+    const metaBox = contentEl.createDiv({ cls: 'cskb-switch-warning' });
+    metaBox.createDiv({ text: `服务器最新历史：${formatHistorySummary(c.serverEntry)}` });
+    metaBox.createDiv({
+      text: `受影响的本地项 (${localPaths.length})：${localPaths.slice(0, 8).join('、')}${localPaths.length > 8 ? ` 等共 ${localPaths.length} 项` : ''}`,
+      cls: 'cskb-muted',
+      attr: { style: 'margin-top:4px;word-break:break-all;' }
+    });
 
-    const btnRow = contentEl.createDiv({ cls: 'cskb-controls' });
-    const btnForce = btnRow.createEl('button', { text: '强制使用本地版本覆盖服务器', cls: 'mod-warning' });
-    btnForce.onclick = async () => {
+    if (c.serverContent != null) {
+      contentEl.createDiv({ text: '服务器最新版内容预览：', cls: 'cskb-muted', attr: { style: 'margin-bottom:4px;' } });
+      const preview = contentEl.createEl('pre', { cls: 'cskb-pane-content' });
+      preview.style.maxHeight = '200px';
+      preview.style.border = '1px solid var(--background-modifier-border)';
+      preview.style.marginBottom = '12px';
+      preview.textContent = c.serverContent;
+    }
+
+    const btnRow = contentEl.createDiv({ cls: 'cskb-controls', attr: { style: 'margin-top:10px;' } });
+    const btnHistory = btnRow.createEl('button', { text: '📜 打开版本管理 / 历史记录', cls: 'mod-cta' });
+    btnHistory.onclick = () => {
       this.close();
-      await this.onResolve('force');
+      new HistoryModal(this.plugin, 'target', conflictPath, {
+        includeDescendants: isFolderConflict,
+        conflict: c,
+        onConflictResolved: () => { if (typeof this.onDone === 'function') this.onDone(); }
+      }).open();
     };
-    const btnServer = btnRow.createEl('button', { text: '放弃本地改动，使用服务器版本', cls: 'mod-cta' });
+
+    const serverLabel = cType === 'parent_deleted' || cType === 'target_deleted'
+      ? '采用服务器最新操作（清理本地冲突项）'
+      : cType === 'parent_moved' || cType === 'target_moved'
+        ? '采用服务器最新操作（跟随移动/重命名）'
+        : cType === 'folder_modified'
+          ? '保留并拉取服务器最新文件夹'
+          : '采用服务器最新版';
+    const btnServer = btnRow.createEl('button', { text: serverLabel });
     btnServer.onclick = async () => {
       this.close();
-      await this.onResolve('server');
+      await this.plugin.resolveConflictUseServer(c);
+      if (typeof this.onDone === 'function') this.onDone();
     };
+
+    const localLabel = cType === 'folder_modified'
+      ? '强制按本地删除服务器文件夹'
+      : cType === 'parent_deleted' || cType === 'parent_moved'
+        ? '以本地为准强行重建并上传为新版本'
+        : '强制以本地版本上传为新版本';
+    const btnForce = btnRow.createEl('button', { text: localLabel, cls: 'mod-warning' });
+    btnForce.onclick = async () => {
+      this.close();
+      await this.plugin.resolveConflictForceLocal(c);
+      if (typeof this.onDone === 'function') this.onDone();
+    };
+
+    if ((cType === 'target_modified' || cType === 'target_exists') && !isFolderConflict && localPaths.length === 1) {
+      const btnCopy = btnRow.createEl('button', { text: '另存为本地冲突副本' });
+      btnCopy.onclick = async () => {
+        this.close();
+        await this.plugin.resolveConflictSaveCopy(c);
+        if (typeof this.onDone === 'function') this.onDone();
+      };
+    }
+
+    const btnLater = btnRow.createEl('button', { text: '暂不处理' });
+    btnLater.onclick = () => this.close();
   }
 }
+
+class SyncIssuesModal extends Modal {
+  constructor(plugin, opts = {}) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.initialFocusKeys = Array.isArray(opts.focusKeys) && opts.focusKeys.length > 0 ? new Set(opts.focusKeys) : null;
+    this.onDone = opts.onDone || null;
+    this.selectedKeys = new Set();
+    this.busy = false;
+  }
+
+  getIssues() {
+    return this.plugin.getAllSyncIssues();
+  }
+
+  onOpen() {
+    try {
+      if (this.modalEl && this.modalEl.style) {
+        this.modalEl.style.maxWidth = '94vw';
+        this.modalEl.style.width = '760px';
+      }
+      const { contentEl } = this;
+      contentEl.empty();
+
+      const issues = this.getIssues();
+      if (this.selectedKeys.size === 0) {
+        for (const it of issues) {
+          if (!this.initialFocusKeys || this.initialFocusKeys.has(it.issueKey)) {
+            this.selectedKeys.add(it.issueKey);
+          }
+        }
+      } else {
+        const valid = new Set(issues.map(i => i.issueKey));
+        for (const k of Array.from(this.selectedKeys)) {
+          if (!valid.has(k)) this.selectedKeys.delete(k);
+        }
+      }
+
+      contentEl.createEl('h3', { text: '⚠️ 同步失败与版本冲突处理' });
+      if (issues.length === 0) {
+        contentEl.createEl('p', { text: '✅ 当前没有待处理的同步失败或版本冲突。', cls: 'cskb-muted' });
+        const btnClose = contentEl.createEl('button', { text: '关闭', cls: 'mod-cta' });
+        btnClose.onclick = () => this.close();
+        return;
+      }
+
+      contentEl.createEl('p', {
+        text: `共 ${issues.length} 项需要处理。请勾选要处理的条目，然后选择「还原到服务器版本」或「强制更新替换服务器版本为新版本」。`,
+        cls: 'cskb-muted'
+      });
+
+      const toolRow = contentEl.createDiv({ cls: 'cskb-issue-toolbar' });
+      const selectAllLabel = toolRow.createEl('label', { cls: 'cskb-controls', attr: { style: 'cursor:pointer;font-size:12.5px;' } });
+      const chkAll = selectAllLabel.createEl('input', { type: 'checkbox' });
+      const countSpan = toolRow.createSpan({ cls: 'cskb-muted' });
+
+      const listEl = contentEl.createDiv({ cls: 'cskb-issue-list' });
+      const rowCheckboxes = [];
+      const syncSelectState = () => {
+        chkAll.checked = issues.length > 0 && this.selectedKeys.size === issues.length;
+        chkAll.indeterminate = this.selectedKeys.size > 0 && this.selectedKeys.size < issues.length;
+        countSpan.textContent = `已选 ${this.selectedKeys.size} / ${issues.length} 项`;
+      };
+
+      chkAll.onchange = () => {
+        this.selectedKeys.clear();
+        if (chkAll.checked) {
+          for (const it of issues) this.selectedKeys.add(it.issueKey);
+        }
+        for (const cb of rowCheckboxes) cb.checked = chkAll.checked;
+        syncSelectState();
+      };
+
+      const opLabels = { push: '上传', pull: '拉取', mkdir: '建目录', delete: '删除', move: '移动' };
+      for (const it of issues) {
+        const row = listEl.createDiv({ cls: 'cskb-issue-row' });
+        const head = row.createDiv({ cls: 'cskb-issue-head' });
+        const cb = head.createEl('input', { type: 'checkbox' });
+        cb.checked = this.selectedKeys.has(it.issueKey);
+        cb.onchange = () => {
+          if (cb.checked) this.selectedKeys.add(it.issueKey);
+          else this.selectedKeys.delete(it.issueKey);
+          syncSelectState();
+        };
+        rowCheckboxes.push(cb);
+
+        const badge = head.createSpan({
+          text: it.kind === 'conflict' ? '冲突' : '失败',
+          cls: it.kind === 'conflict' ? 'cskb-issue-badge is-conflict' : 'cskb-issue-badge is-failure'
+        });
+        badge.setAttr('title', it.kind === 'conflict' ? '版本冲突 (409)' : '同步失败');
+
+        const opTag = opLabels[it.action] || it.action || '同步';
+        head.createSpan({ text: `[${opTag}]`, cls: 'cskb-muted' });
+        head.createSpan({ text: it.conflictPath || it.targetPath, cls: 'cskb-issue-path' });
+
+        const btnHist = head.createEl('button', { text: '📜 历史', cls: 'cskb-issue-mini-btn' });
+        btnHist.onclick = () => {
+          const isDir = it.conflictType === 'parent_deleted' || it.conflictType === 'parent_moved' || it.conflictType === 'folder_modified' || (it.serverEntry && it.serverEntry.kind === 'folder');
+          const cObj = it.kind === 'conflict' ? it.raw : null;
+          this.close();
+          new HistoryModal(this.plugin, 'target', it.conflictPath || it.targetPath, {
+            includeDescendants: isDir,
+            conflict: cObj,
+            onConflictResolved: () => {
+              if (this.plugin.getAllSyncIssues().length > 0) new SyncIssuesModal(this.plugin).open();
+            }
+          }).open();
+        };
+
+        row.createDiv({ text: `原因：${it.reason || '未知错误'}`, cls: 'cskb-issue-reason' });
+        if (it.serverEntry) {
+          row.createDiv({ text: `服务器历史：${formatHistorySummary(it.serverEntry)}`, cls: 'cskb-muted', attr: { style: 'margin-left:24px;margin-top:2px;' } });
+        }
+        if (Array.isArray(it.localPaths) && (it.localPaths.length > 1 || (it.localPaths[0] && it.localPaths[0] !== (it.conflictPath || it.targetPath)))) {
+          row.createDiv({
+            text: `影响文件 (${it.localPaths.length})：${it.localPaths.slice(0, 6).join('、')}${it.localPaths.length > 6 ? ` 等 ${it.localPaths.length} 项` : ''}`,
+            cls: 'cskb-muted',
+            attr: { style: 'margin-left:24px;margin-top:2px;word-break:break-all;' }
+          });
+        }
+      }
+      syncSelectState();
+
+      const btnRow = contentEl.createDiv({ cls: 'cskb-controls', attr: { style: 'margin-top:12px;' } });
+      const runBatch = async mode => {
+        if (this.busy) return;
+        const chosen = issues.filter(it => this.selectedKeys.has(it.issueKey));
+        if (chosen.length === 0) {
+          new Notice('请先勾选至少一个文件或目录');
+          return;
+        }
+        this.busy = true;
+        try {
+          await this.plugin.resolveSyncIssuesBatch(chosen, mode);
+        } finally {
+          this.busy = false;
+        }
+        if (this.plugin.getAllSyncIssues().length > 0) {
+          this.initialFocusKeys = null;
+          this.selectedKeys.clear();
+          this.onOpen();
+        } else {
+          this.close();
+          if (typeof this.onDone === 'function') this.onDone();
+        }
+      };
+
+      const btnServer = btnRow.createEl('button', { text: '还原到服务器版本', cls: 'mod-cta' });
+      btnServer.onclick = () => runBatch('server');
+
+      const btnForce = btnRow.createEl('button', { text: '强制更新替换服务器版本为新版本', cls: 'mod-warning' });
+      btnForce.onclick = () => runBatch('force');
+
+      const btnAllHist = btnRow.createEl('button', { text: '📜 全库版本管理' });
+      btnAllHist.onclick = () => {
+        this.close();
+        new HistoryModal(this.plugin, 'all', '').open();
+      };
+
+      const btnLater = btnRow.createEl('button', { text: '暂不处理' });
+      btnLater.onclick = () => this.close();
+    } catch (err) {
+      console.error('SyncIssuesModal open error:', err);
+      new Notice('打开同步异常界面失败: ' + err.message);
+    }
+  }
+}
+
+class ConflictListModal extends SyncIssuesModal {}
 
 class ServerSwitchModal extends Modal {
   constructor(app, info, onAction) {
@@ -196,76 +467,104 @@ class ServerSwitchModal extends Modal {
 }
 
 class HistoryModal extends Modal {
-  constructor(plugin, initialScope, notePath) {
+  constructor(plugin, initialScope, notePath, opts = {}) {
     super(plugin.app);
     this.plugin = plugin;
-    this.scope = initialScope === 'note' && notePath ? 'note' : 'all';
+    this.scope = initialScope === 'target' && notePath ? 'target' : (initialScope === 'note' && notePath ? 'note' : 'all');
     this.notePath = notePath || '';
+    this.includeDescendants = Boolean(opts.includeDescendants);
+    this.conflict = opts.conflict || null;
+    this.onConflictResolved = opts.onConflictResolved || null;
     this.activeItem = null;
     this.viewMode = 'raw'; // 'raw' | 'diff'
   }
 
   onOpen() {
-    this.modalEl.style.width = '880px';
-    this.modalEl.style.maxWidth = '92vw';
-    const { contentEl } = this;
-    contentEl.empty();
+    try {
+      if (this.modalEl && this.modalEl.style) {
+        this.modalEl.style.width = '880px';
+        this.modalEl.style.maxWidth = '92vw';
+      }
+      const { contentEl } = this;
+      contentEl.empty();
 
-    const header = contentEl.createDiv({ cls: 'cskb-modal-header' });
-    this.titleEl = header.createEl('h3', { text: '📜 历史记录与版本回溯', style: 'margin:0;' });
+      const header = contentEl.createDiv({ cls: 'cskb-modal-header' });
+      this.headingEl = header.createEl('h3', { text: '📜 历史记录与版本回溯', attr: { style: 'margin:0;' } });
 
-    const controls = header.createDiv({ cls: 'cskb-controls' });
-    this.btnAll = controls.createEl('button', { text: '全库操作' });
-    this.btnNote = controls.createEl('button', { text: '当前文档' });
-    if (!this.notePath) this.btnNote.style.display = 'none';
+      const controls = header.createDiv({ cls: 'cskb-controls' });
+      this.btnAll = controls.createEl('button', { text: '全库操作' });
+      this.btnNote = controls.createEl('button', { text: this.includeDescendants ? '当前冲突目录' : '当前文档' });
+      if (!this.notePath) this.btnNote.style.display = 'none';
 
-    const hideLabel = controls.createEl('label', { cls: 'cskb-controls', attr: { style: 'font-size:12px;cursor:pointer;' } });
-    this.chkHideBackup = hideLabel.createEl('input', { type: 'checkbox' });
-    this.chkHideBackup.checked = !!this.plugin.settings.hideBackupHistory;
-    hideLabel.createSpan({ text: '隐藏备份记录' });
+      const hideLabel = controls.createEl('label', { cls: 'cskb-controls', attr: { style: 'font-size:12px;cursor:pointer;' } });
+      this.chkHideBackup = hideLabel.createEl('input', { type: 'checkbox' });
+      this.chkHideBackup.checked = !!this.plugin.settings.hideBackupHistory;
+      hideLabel.createSpan({ text: '隐藏备份记录' });
 
-    this.chkHideBackup.onchange = async () => {
-      this.plugin.settings.hideBackupHistory = this.chkHideBackup.checked;
-      await this.plugin.saveSettings();
+      this.chkHideBackup.onchange = async () => {
+        this.plugin.settings.hideBackupHistory = this.chkHideBackup.checked;
+        await this.plugin.saveSettings();
+        this.loadList();
+      };
+      this.btnAll.onclick = () => {
+        this.scope = 'all';
+        this.loadList();
+      };
+      this.btnNote.onclick = () => {
+        if (!this.notePath) return;
+        this.scope = this.includeDescendants ? 'target' : 'note';
+        this.loadList();
+      };
+
+      if (this.conflict) {
+        const cBar = contentEl.createDiv({ cls: 'cskb-switch-warning' });
+        cBar.createDiv({ text: `⚠️ 关联冲突：${this.conflict.message || this.conflict.conflictPath}`, attr: { style: 'font-weight:600;' } });
+        const cBtns = cBar.createDiv({ cls: 'cskb-controls', attr: { style: 'margin-top:6px;' } });
+        const btnUseServer = cBtns.createEl('button', { text: '还原到服务器最新操作' });
+        btnUseServer.onclick = async () => {
+          await this.plugin.resolveConflictUseServer(this.conflict);
+          this.close();
+          if (typeof this.onConflictResolved === 'function') this.onConflictResolved();
+        };
+        const btnForceLocal = cBtns.createEl('button', { text: '强制更新替换服务器版本为新版本', cls: 'mod-warning' });
+        btnForceLocal.onclick = async () => {
+          await this.plugin.resolveConflictForceLocal(this.conflict);
+          this.close();
+          if (typeof this.onConflictResolved === 'function') this.onConflictResolved();
+        };
+      }
+
+      const layout = contentEl.createDiv({ cls: 'cskb-history-layout' });
+      this.listEl = layout.createDiv({ cls: 'cskb-history-list' });
+
+      const pane = layout.createDiv({ cls: 'cskb-history-pane' });
+      const bar = pane.createDiv({ cls: 'cskb-pane-bar' });
+      this.metaEl = bar.createSpan({ text: '请选择左侧一条历史记录', cls: 'cskb-muted' });
+
+      const paneBtns = bar.createDiv({ cls: 'cskb-controls' });
+      this.btnRaw = paneBtns.createEl('button', { text: '原文' });
+      this.btnDiff = paneBtns.createEl('button', { text: '与当前对比' });
+      this.btnRestore = paneBtns.createEl('button', { text: '恢复此版本', cls: 'mod-cta' });
+      this.btnRaw.style.display = 'none';
+      this.btnDiff.style.display = 'none';
+      this.btnRestore.style.display = 'none';
+
+      this.btnRaw.onclick = () => {
+        this.viewMode = 'raw';
+        this.renderPane();
+      };
+      this.btnDiff.onclick = () => {
+        this.viewMode = 'diff';
+        this.renderPane();
+      };
+      this.btnRestore.onclick = () => this.doRestore();
+
+      this.contentPre = pane.createEl('pre', { cls: 'cskb-pane-content' });
       this.loadList();
-    };
-    this.btnAll.onclick = () => {
-      this.scope = 'all';
-      this.loadList();
-    };
-    this.btnNote.onclick = () => {
-      if (!this.notePath) return;
-      this.scope = 'note';
-      this.loadList();
-    };
-
-    const layout = contentEl.createDiv({ cls: 'cskb-history-layout' });
-    this.listEl = layout.createDiv({ cls: 'cskb-history-list' });
-
-    const pane = layout.createDiv({ cls: 'cskb-history-pane' });
-    const bar = pane.createDiv({ cls: 'cskb-pane-bar' });
-    this.metaEl = bar.createSpan({ text: '请选择左侧一条历史记录', cls: 'cskb-muted' });
-
-    const paneBtns = bar.createDiv({ cls: 'cskb-controls' });
-    this.btnRaw = paneBtns.createEl('button', { text: '原文' });
-    this.btnDiff = paneBtns.createEl('button', { text: '与当前对比' });
-    this.btnRestore = paneBtns.createEl('button', { text: '恢复此版本', cls: 'mod-cta' });
-    this.btnRaw.style.display = 'none';
-    this.btnDiff.style.display = 'none';
-    this.btnRestore.style.display = 'none';
-
-    this.btnRaw.onclick = () => {
-      this.viewMode = 'raw';
-      this.renderPane();
-    };
-    this.btnDiff.onclick = () => {
-      this.viewMode = 'diff';
-      this.renderPane();
-    };
-    this.btnRestore.onclick = () => this.doRestore();
-
-    this.contentPre = pane.createEl('pre', { cls: 'cskb-pane-content' });
-    this.loadList();
+    } catch (err) {
+      console.error('HistoryModal open error:', err);
+      new Notice('打开历史记录窗口失败: ' + err.message);
+    }
   }
 
   getRestoreLabel(entry) {
@@ -277,11 +576,14 @@ class HistoryModal extends Modal {
   }
 
   async loadList() {
-    this.btnAll.toggleClass('mod-cta', this.scope === 'all');
-    this.btnNote.toggleClass('mod-cta', this.scope === 'note');
-    this.titleEl.textContent = this.scope === 'all'
-      ? '📜 全库操作历史与回溯'
-      : `📜 版本历史 — ${this.notePath}`;
+    const isScoped = this.scope === 'note' || this.scope === 'target';
+    this.btnAll.classList.toggle('mod-cta', this.scope === 'all');
+    this.btnNote.classList.toggle('mod-cta', isScoped);
+    if (this.headingEl) {
+      this.headingEl.textContent = this.scope === 'all'
+        ? '📜 全库操作历史与回溯'
+        : `📜 版本历史 — ${this.notePath}`;
+    }
 
     this.listEl.empty();
     this.listEl.createDiv({ text: '加载中...', cls: 'cskb-muted', attr: { style: 'padding:12px;' } });
@@ -293,10 +595,18 @@ class HistoryModal extends Modal {
     this.activeItem = null;
 
     try {
+      if (!this.plugin.user && !this.plugin.isServerSwitchPending()) {
+        const ok = await this.plugin.ensureLoggedIn(false);
+        if (!ok) {
+          this.listEl.empty();
+          this.listEl.createDiv({ text: '请先登录门户账号后再查看历史记录。', cls: 'cskb-muted', attr: { style: 'padding:12px;' } });
+          return;
+        }
+      }
       const hideBackup = this.chkHideBackup.checked ? '1' : '0';
       const url = this.scope === 'all'
         ? `/api/history/all?hideBackup=${hideBackup}&limit=200`
-        : `/api/history?path=${encodeURIComponent(this.notePath)}&hideBackup=${hideBackup}`;
+        : `/api/history?path=${encodeURIComponent(this.notePath)}&hideBackup=${hideBackup}${this.includeDescendants ? '&includeDescendants=1' : ''}`;
       const data = await this.plugin.api(url);
       this.listEl.empty();
       const versions = data.versions || [];
@@ -309,9 +619,11 @@ class HistoryModal extends Modal {
         const item = this.listEl.createDiv({ cls: 'cskb-history-item' });
         const actText = ACTION_LABELS[v.action] || v.action;
         const kindSuffix = v.kind === 'folder' ? '文件夹' : '';
-        item.createDiv({ text: `${v.author} · ${actText}${kindSuffix}`, attr: { style: 'font-weight:600;' } });
+        const revPrefix = Number.isInteger(v.rev) ? `#${v.rev} · ` : '';
+        const conflictTag = v.conflictResolved === 'local' ? ' [冲突强制]' : '';
+        item.createDiv({ text: `${revPrefix}${v.author} · ${actText}${kindSuffix}${conflictTag}`, attr: { style: 'font-weight:600;' } });
 
-        if (this.scope === 'all' || v.fromPath) {
+        if (this.scope === 'all' || this.scope === 'target' || v.fromPath) {
           const icon = v.kind === 'folder' ? '📁' : '📄';
           const pathTxt = v.fromPath ? `${v.fromPath} → ${v.path}` : v.path;
           item.createDiv({ text: `${icon} ${pathTxt}`, attr: { style: 'font-size:11px;word-break:break-all;margin-top:2px;' } });
@@ -319,15 +631,15 @@ class HistoryModal extends Modal {
 
         const timeStr = new Date(v.time).toLocaleString('zh-CN', { hour12: false });
         const extra = v.kind === 'folder' && v.fileCount != null ? ` · 含${v.fileCount}个文件` : '';
-        item.createDiv({ text: `${timeStr} (${v.source === 'webdav' ? 'WebDAV' : 'Web'}${extra})`, cls: 'cskb-muted', attr: { style: 'margin-top:2px;' } });
+        item.createDiv({ text: `${timeStr} (${formatSourceLabel(v.source)}${extra})`, cls: 'cskb-muted', attr: { style: 'margin-top:2px;' } });
 
         item.onclick = async () => {
-          this.listEl.querySelectorAll('.cskb-history-item').forEach(el => el.removeClass('is-active'));
-          item.addClass('is-active');
+          this.listEl.querySelectorAll('.cskb-history-item').forEach(el => el.classList.remove('is-active'));
+          item.classList.add('is-active');
           try {
             const detail = await this.plugin.api(`/api/history/content?id=${encodeURIComponent(v.id)}`);
             this.activeItem = detail;
-            this.metaEl.textContent = `${v.author} 于 ${timeStr}${v.size != null ? ` (${v.size} 字节)` : ''}`;
+            this.metaEl.textContent = `${revPrefix}${v.author} 于 ${timeStr}${v.size != null ? ` (${v.size} 字节)` : ''}`;
             this.renderPane();
           } catch (err) {
             new Notice('读取历史详情失败: ' + err.message);
@@ -349,8 +661,8 @@ class HistoryModal extends Modal {
     this.btnDiff.style.display = isMd ? '' : 'none';
     if (!isMd && this.viewMode === 'diff') this.viewMode = 'raw';
 
-    this.btnRaw.toggleClass('mod-cta', this.viewMode === 'raw');
-    this.btnDiff.toggleClass('mod-cta', this.viewMode === 'diff');
+    this.btnRaw.classList.toggle('mod-cta', this.viewMode === 'raw');
+    this.btnDiff.classList.toggle('mod-cta', this.viewMode === 'diff');
 
     if (this.plugin.canWritePath(entry.path) && (!entry.fromPath || this.plugin.canWritePath(entry.fromPath))) {
       this.btnRestore.textContent = this.getRestoreLabel(entry);
@@ -368,8 +680,8 @@ class HistoryModal extends Modal {
       const lines = computeSimpleDiffLines(this.activeItem.content || '', localText);
       for (const ln of lines) {
         const span = this.contentPre.createSpan({ text: ln.text + '\n' });
-        if (ln.type === 'add') span.addClass('cskb-diff-add');
-        if (ln.type === 'del') span.addClass('cskb-diff-del');
+        if (ln.type === 'add') span.classList.add('cskb-diff-add');
+        if (ln.type === 'del') span.classList.add('cskb-diff-del');
       }
     }
   }
@@ -382,9 +694,13 @@ class HistoryModal extends Modal {
         method: 'POST',
         body: JSON.stringify({ id: entry.id })
       });
+      if (this.conflict) {
+        await this.plugin.clearConflict(this.conflict.conflictPath);
+      }
       new Notice(`✅ 已执行「${this.getRestoreLabel(entry)}」`);
       this.close();
       await this.plugin.syncFromServerOnly();
+      if (typeof this.onConflictResolved === 'function') this.onConflictResolved();
       if (res.path && (res.restoredType === 'file' || res.restoredType === 'move')) {
         const tf = this.app.vault.getAbstractFileByPath(res.path);
         if (tf instanceof TFile) {
@@ -593,6 +909,12 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     if (!this.settings.syncedMeta || typeof this.settings.syncedMeta !== 'object') {
       this.settings.syncedMeta = {};
     }
+    if (!this.settings.pendingConflicts || typeof this.settings.pendingConflicts !== 'object') {
+      this.settings.pendingConflicts = {};
+    }
+    if (!this.settings.pendingFailures || typeof this.settings.pendingFailures !== 'object') {
+      this.settings.pendingFailures = {};
+    }
     if (!this.settings.boundPortalUrl) {
       const curUrl = normalizePortalUrl(this.settings.portalUrl);
       if (curUrl && (this.settings.sessionCookie || Object.keys(this.settings.syncedMeta).length > 0)) {
@@ -616,6 +938,10 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     this.createFirstQueuedAt = 0;
 
     this.statusBarEl = this.addStatusBarItem();
+    if (this.statusBarEl) {
+      if (this.statusBarEl.style) this.statusBarEl.style.cursor = 'pointer';
+      this.statusBarEl.addEventListener('click', () => this.openConflictOrHistory());
+    }
     this.updateStatusBar();
 
     this.addRibbonIcon('refresh-cw', '本地知识库：立即双向同步 (门户 + WebDAV)', () => this.syncNow());
@@ -654,6 +980,11 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       name: '查看全库操作历史与回溯（含文件夹/文件增删改移）',
       callback: () => new HistoryModal(this, 'all', '').open()
     });
+    this.addCommand({
+      id: 'cskb-open-conflicts',
+      name: '查看并处理同步冲突与失败',
+      callback: () => this.openConflictManager()
+    });
 
     this.registerEvent(this.app.workspace.on('file-open', () => this.updateStatusBar()));
 
@@ -670,9 +1001,13 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           .setIcon('refresh-cw')
           .onClick(() => this.syncNow(false)));
         menu.addItem(item => item
+          .setTitle('📜 查看此文件夹历史与回溯')
+          .setIcon('history')
+          .onClick(() => this.openHistorySafe('target', file.path, { includeDescendants: true })));
+        menu.addItem(item => item
           .setTitle('📜 查看全库操作历史与回溯')
           .setIcon('history')
-          .onClick(() => new HistoryModal(this, 'all', '').open()));
+          .onClick(() => this.openHistorySafe('all', '')));
       } else if (file instanceof TFile) {
         menu.addItem(item => item
           .setTitle(file.extension === 'md' ? '🔄 双向同步此笔记' : '🔄 双向同步此文件')
@@ -682,12 +1017,10 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           .setTitle('🔄 双向同步整个知识库')
           .setIcon('refresh-cw')
           .onClick(() => this.syncNow(false)));
-        if (file.extension === 'md') {
-          menu.addItem(item => item
-            .setTitle('📜 查看版本历史与回溯')
-            .setIcon('history')
-            .onClick(() => new HistoryModal(this, 'note', file.path).open()));
-        }
+        menu.addItem(item => item
+          .setTitle('📜 查看版本历史与回溯')
+          .setIcon('history')
+          .onClick(() => this.openHistorySafe('note', file.path)));
       }
     }));
 
@@ -707,7 +1040,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         menu.addItem(item => item
           .setTitle('📜 查看当前笔记历史与回溯')
           .setIcon('history')
-          .onClick(() => new HistoryModal(this, 'note', f.path).open()));
+          .onClick(() => this.openHistorySafe('note', f.path)));
       }
     }));
 
@@ -735,7 +1068,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     await this.saveData(this.settings);
   }
 
-  setMeta(relPath, localMtime, remoteMtime, size, hash = null) {
+  setMeta(relPath, localMtime, remoteMtime, size, hash = null, rev = null) {
     const prev = this.settings.syncedMeta[relPath] || {};
     const next = {
       lm: localMtime != null ? localMtime : (prev.lm || 0),
@@ -748,7 +1081,501 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     } else if (prev.h) {
       next.h = prev.h;
     }
+    if (Number.isInteger(rev) && rev >= 0) {
+      next.rev = rev;
+    } else if (Number.isInteger(prev.rev) && prev.rev >= 0) {
+      next.rev = prev.rev;
+    }
     this.settings.syncedMeta[relPath] = next;
+  }
+
+  getBaseRevForPath(relPath) {
+    const meta = this.settings.syncedMeta[relPath];
+    if (meta && Number.isInteger(meta.rev) && meta.rev >= 0) return meta.rev;
+    if (Number.isInteger(this.settings.lastSyncRev) && this.settings.lastSyncRev >= 0) return this.settings.lastSyncRev;
+    return null;
+  }
+
+  getPendingConflictList() {
+    return Object.values(this.settings.pendingConflicts || {});
+  }
+
+  findActiveConflictForPath(relPath) {
+    const conflicts = this.settings.pendingConflicts || {};
+    if (conflicts[relPath]) return conflicts[relPath];
+    for (const anc of getAncestorPaths(relPath)) {
+      if (conflicts[anc]) return conflicts[anc];
+    }
+    const prefix = relPath + '/';
+    for (const [k, v] of Object.entries(conflicts)) {
+      if (k.startsWith(prefix)) return v;
+    }
+    return null;
+  }
+
+  registerConflict(conflictData, localPaths = null) {
+    if (!this.settings.pendingConflicts || typeof this.settings.pendingConflicts !== 'object') {
+      this.settings.pendingConflicts = {};
+    }
+    if (!this.settings.pendingFailures || typeof this.settings.pendingFailures !== 'object') {
+      this.settings.pendingFailures = {};
+    }
+    const key = conflictData.conflictPath || conflictData.targetPath;
+    if (!key) return null;
+    const prev = this.settings.pendingConflicts[key];
+    const incomingPaths = Array.isArray(localPaths) && localPaths.length > 0
+      ? localPaths
+      : (Array.isArray(conflictData.localPaths) && conflictData.localPaths.length > 0
+        ? conflictData.localPaths
+        : [conflictData.targetPath || key]);
+    const mergedPaths = Array.from(new Set([...(prev && Array.isArray(prev.localPaths) ? prev.localPaths : []), ...incomingPaths]));
+    const entry = {
+      conflictType: conflictData.conflictType || (prev && prev.conflictType) || 'target_modified',
+      conflictPath: key,
+      targetPath: conflictData.targetPath || key,
+      message: conflictData.message || (prev && prev.message) || `路径「${key}」存在版本冲突`,
+      serverEntry: conflictData.serverEntry || (prev && prev.serverEntry) || null,
+      serverContent: conflictData.serverContent !== undefined ? conflictData.serverContent : (prev ? prev.serverContent : undefined),
+      serverMtimeMs: conflictData.serverMtimeMs !== undefined ? conflictData.serverMtimeMs : (prev ? prev.serverMtimeMs : undefined),
+      serverHash: conflictData.serverHash !== undefined ? conflictData.serverHash : (prev ? prev.serverHash : undefined),
+      currentRev: Number.isInteger(conflictData.currentRev) ? conflictData.currentRev : (prev ? prev.currentRev : this.settings.lastSyncRev),
+      localPaths: mergedPaths,
+      detectedAt: Date.now()
+    };
+    this.settings.pendingConflicts[key] = entry;
+    if (this.settings.pendingFailures && this.settings.pendingFailures[key]) {
+      delete this.settings.pendingFailures[key];
+    }
+    this.updateStatusBar();
+    return entry;
+  }
+
+  async clearConflict(conflictPath) {
+    if (this.settings.pendingConflicts && this.settings.pendingConflicts[conflictPath]) {
+      delete this.settings.pendingConflicts[conflictPath];
+      await this.saveSettings();
+      this.updateStatusBar();
+    }
+  }
+
+  openHistorySafe(scope, targetPath, opts = {}) {
+    try {
+      new HistoryModal(this, scope, targetPath, opts).open();
+    } catch (err) {
+      console.error('openHistorySafe error:', err);
+      new Notice('打开历史记录失败: ' + err.message);
+    }
+  }
+
+  getPendingFailureList() {
+    return Object.values(this.settings.pendingFailures || {});
+  }
+
+  getAllSyncIssues() {
+    const out = [];
+    for (const c of this.getPendingConflictList()) {
+      const key = c.conflictPath || c.targetPath;
+      out.push({
+        issueKey: `conflict:${key}`,
+        kind: 'conflict',
+        conflictType: c.conflictType || 'target_modified',
+        conflictPath: key,
+        targetPath: c.targetPath || key,
+        action: c.action || 'push',
+        reason: c.message || `存在版本冲突 (${c.conflictType || 'conflict'})`,
+        serverEntry: c.serverEntry || null,
+        localPaths: Array.isArray(c.localPaths) && c.localPaths.length > 0 ? c.localPaths : [c.targetPath || key],
+        raw: c
+      });
+    }
+    for (const f of this.getPendingFailureList()) {
+      out.push({
+        issueKey: `failure:${f.path}`,
+        kind: 'failure',
+        conflictPath: f.path,
+        targetPath: f.path,
+        action: f.action || 'push',
+        reason: f.reason || '同步失败',
+        status: f.status || null,
+        serverEntry: null,
+        localPaths: [f.path],
+        raw: f
+      });
+    }
+    return out;
+  }
+
+  registerFailure(targetPath, action, err, extra = {}) {
+    if (!targetPath) return null;
+    if (!this.settings.pendingFailures || typeof this.settings.pendingFailures !== 'object') {
+      this.settings.pendingFailures = {};
+    }
+    const reason = (err && (err.data && (err.data.message || err.data.error) || err.message)) || String(err || '未知错误');
+    const entry = {
+      path: targetPath,
+      action: action || 'push',
+      reason,
+      status: err && err.status ? err.status : (extra.status || null),
+      fromPath: extra.fromPath || null,
+      at: Date.now()
+    };
+    this.settings.pendingFailures[targetPath] = entry;
+    this.updateStatusBar();
+    return entry;
+  }
+
+  clearFailure(targetPath) {
+    if (this.settings.pendingFailures && this.settings.pendingFailures[targetPath]) {
+      delete this.settings.pendingFailures[targetPath];
+      this.updateStatusBar();
+    }
+  }
+
+  async resolveFailureUseServer(failure) {
+    const targetPath = failure.targetPath || failure.conflictPath || failure.path;
+    if (!targetPath) return false;
+    this.isApplyingRemote = true;
+    try {
+      if (failure.action === 'mkdir' || failure.action === 'move') {
+        this.clearFailure(targetPath);
+        await this.syncFromServerOnly();
+        return true;
+      }
+      const isMd = targetPath.toLowerCase().endsWith('.md');
+      if (isMd) {
+        let noteData = null;
+        try {
+          noteData = await this.api(`/api/note?path=${encodeURIComponent(targetPath)}`);
+        } catch (err) {
+          if (err.status === 404) {
+            new Notice(`ℹ️ 服务器上不存在「${targetPath}」，未删除本地文件；如需上传请勾选后点「强制更新替换服务器版本」`);
+            return false;
+          }
+          throw err;
+        }
+        await this.ensureFolder(getParentDir(targetPath));
+        const local = this.app.vault.getAbstractFileByPath(targetPath);
+        if (local instanceof TFile) {
+          await this.app.vault.modify(local, noteData.content);
+          this.setMeta(targetPath, local.stat.mtime, noteData.mtimeMs || Date.now(), local.stat.size, noteData.hash || null, noteData.currentRev);
+        } else {
+          const created = await this.app.vault.create(targetPath, noteData.content);
+          this.setMeta(targetPath, created.stat.mtime, noteData.mtimeMs || Date.now(), created.stat.size, noteData.hash || null, noteData.currentRev);
+        }
+        this.clearFailure(targetPath);
+        return true;
+      } else {
+        const buf = await this.fetchAssetBuffer(targetPath);
+        if (!buf) {
+          new Notice(`ℹ️ 服务器上不存在「${targetPath}」，未删除本地文件；如需上传请勾选后点「强制更新替换服务器版本」`);
+          return false;
+        }
+        await this.ensureFolder(getParentDir(targetPath));
+        const local = this.app.vault.getAbstractFileByPath(targetPath);
+        if (local instanceof TFile) {
+          await this.app.vault.modifyBinary(local, buf);
+          this.setMeta(targetPath, local.stat.mtime, Date.now(), buf.byteLength, null, null);
+        } else {
+          const created = await this.app.vault.createBinary(targetPath, buf);
+          this.setMeta(targetPath, created.stat.mtime, Date.now(), buf.byteLength, null, null);
+        }
+        this.clearFailure(targetPath);
+        return true;
+      }
+    } catch (err) {
+      this.registerFailure(targetPath, 'pull', err);
+      new Notice(`❌ 还原「${targetPath}」失败: ${err.message}`);
+      return false;
+    } finally {
+      this.suppressEventsUntil = Date.now() + 1000;
+      this.isApplyingRemote = false;
+    }
+  }
+
+  async resolveFailureForceLocal(failure) {
+    const targetPath = failure.targetPath || failure.conflictPath || failure.path;
+    if (!targetPath) return false;
+    try {
+      if (failure.action === 'delete') {
+        await this.api(`/api/note?path=${encodeURIComponent(targetPath)}&force=1`, { method: 'DELETE' });
+        this.deleteMetaByPrefix(targetPath);
+        this.clearFailure(targetPath);
+        return true;
+      }
+      if (failure.action === 'move' && failure.raw && failure.raw.fromPath) {
+        await this.api('/api/move', {
+          method: 'POST',
+          body: JSON.stringify({ fromPath: failure.raw.fromPath, toPath: targetPath, force: true })
+        });
+        this.renameMetaByPrefix(failure.raw.fromPath, targetPath);
+        this.clearFailure(targetPath);
+        return true;
+      }
+      const af = this.app.vault.getAbstractFileByPath(targetPath);
+      if (af instanceof TFolder || failure.action === 'mkdir') {
+        await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: targetPath, force: true, skipSync: true }) });
+        this.clearFailure(targetPath);
+        return true;
+      }
+      if (!(af instanceof TFile)) {
+        new Notice(`ℹ️ 本地已不存在「${targetPath}」，无法强制上传`);
+        return false;
+      }
+      if (af.extension === 'md') {
+        const content = await this.app.vault.read(af);
+        const res = await this.api('/api/note', {
+          method: 'PUT',
+          body: JSON.stringify({ path: af.path, content, force: true, skipSync: true })
+        });
+        this.setMeta(af.path, af.stat.mtime, res.mtimeMs || Date.now(), res.size != null ? res.size : af.stat.size, res.hash || null, Number.isInteger(res.rev) ? res.rev : null);
+      } else {
+        await this.uploadBinaryFile(af, true, false, { force: true });
+      }
+      this.clearFailure(targetPath);
+      return true;
+    } catch (err) {
+      this.registerFailure(targetPath, failure.action || 'push', err);
+      new Notice(`❌ 强制上传「${targetPath}」失败: ${err.message}`);
+      return false;
+    }
+  }
+
+  async resolveSyncIssuesBatch(issues, mode) {
+    let ok = 0;
+    let skippedOrFailed = 0;
+    let needSync = false;
+    for (const it of (issues || [])) {
+      if (it.kind === 'conflict') {
+        if (mode === 'server') {
+          await this.resolveConflictUseServer(it.raw);
+          if (!this.settings.pendingConflicts[it.conflictPath]) ok++;
+          else skippedOrFailed++;
+        } else {
+          await this.resolveConflictForceLocal(it.raw);
+          if (!this.settings.pendingConflicts[it.conflictPath]) { ok++; needSync = true; }
+          else skippedOrFailed++;
+        }
+      } else {
+        if (mode === 'server') {
+          const done = await this.resolveFailureUseServer(it);
+          if (done) ok++; else skippedOrFailed++;
+        } else {
+          const done = await this.resolveFailureForceLocal(it);
+          if (done) { ok++; needSync = true; } else skippedOrFailed++;
+        }
+      }
+    }
+    if (needSync) {
+      await this.api('/api/sync', { method: 'POST' }).catch(() => {});
+    }
+    await this.saveSettings();
+    this.updateStatusBar();
+    const label = mode === 'server' ? '还原到服务器版本' : '强制更新替换服务器版本';
+    new Notice(`✅ 批量「${label}」完成：成功 ${ok} 项${skippedOrFailed > 0 ? `，未完成/跳过 ${skippedOrFailed} 项` : ''}`);
+  }
+
+  openConflictManager() {
+    const list = this.getAllSyncIssues();
+    if (list.length === 0) {
+      new Notice('✅ 当前没有未处理的同步失败或冲突');
+      return;
+    }
+    new SyncIssuesModal(this).open();
+  }
+
+  openConflictOrHistory() {
+    if (this.getAllSyncIssues().length > 0) {
+      this.openConflictManager();
+    } else {
+      const f = this.app.workspace.getActiveFile();
+      this.openHistorySafe(f ? 'note' : 'all', f ? f.path : '');
+    }
+  }
+
+  presentConflicts(conflicts) {
+    const list = Array.isArray(conflicts) ? conflicts.filter(Boolean) : [];
+    if (list.length === 0 && this.getAllSyncIssues().length === 0) return;
+    if (list.length === 1 && this.getPendingFailureList().length === 0) {
+      new ConflictModal(this, list[0]).open();
+    } else {
+      const focusKeys = list.map(c => `conflict:${c.conflictPath || c.targetPath}`);
+      new SyncIssuesModal(this, { focusKeys: focusKeys.length > 0 ? focusKeys : null }).open();
+    }
+  }
+
+  presentSyncIssues(focusKeys = null) {
+    const all = this.getAllSyncIssues();
+    if (all.length === 0) return;
+    new SyncIssuesModal(this, { focusKeys }).open();
+  }
+
+  async resolveConflictUseServer(conflict) {
+    if (!conflict) return;
+    const cType = conflict.conflictType || 'target_modified';
+    const key = conflict.conflictPath || conflict.targetPath;
+    const targetPath = conflict.targetPath || key;
+    this.isApplyingRemote = true;
+    try {
+      if (cType === 'parent_deleted' || cType === 'target_deleted' || cType === 'parent_moved' || cType === 'target_moved') {
+        const localPaths = Array.isArray(conflict.localPaths) && conflict.localPaths.length > 0 ? conflict.localPaths : [targetPath];
+        const sortedFiles = [];
+        const sortedDirs = [];
+        for (const lp of localPaths) {
+          const af = this.app.vault.getAbstractFileByPath(lp);
+          if (!af) continue;
+          if (af instanceof TFolder) sortedDirs.push(af);
+          else sortedFiles.push(af);
+        }
+        const rootAf = this.app.vault.getAbstractFileByPath(key);
+        if (rootAf instanceof TFolder && (cType === 'parent_deleted' || cType === 'parent_moved' || cType === 'target_deleted' || cType === 'target_moved')) {
+          const { folders, files } = this.collectLocalItemsUnder(rootAf);
+          for (const f of files) if (!sortedFiles.includes(f)) sortedFiles.push(f);
+          for (const d of folders) if (!sortedDirs.includes(d)) sortedDirs.push(d);
+        }
+        for (const f of sortedFiles) {
+          await this.app.vault.delete(f, true).catch(() => {});
+          this.deleteMetaByPrefix(f.path);
+        }
+        sortedDirs.sort((a, b) => b.path.split('/').length - a.path.split('/').length);
+        for (const d of sortedDirs) {
+          await this.app.vault.delete(d, true).catch(() => {});
+          this.deleteMetaByPrefix(d.path);
+        }
+        this.deleteMetaByPrefix(key);
+        await this.clearConflict(key);
+        if ((cType === 'parent_moved' || cType === 'target_moved') && conflict.serverEntry && conflict.serverEntry.path) {
+          await this.syncFromServerOnly();
+        }
+        new Notice(`✅ 已采用服务器最新操作，清理了本地冲突项「${key}」`);
+      } else if (cType === 'folder_modified') {
+        await this.clearConflict(key);
+        await this.syncFromServerOnly();
+        new Notice(`✅ 已保留并拉取服务器最新文件夹「${key}」`);
+      } else {
+        await this.ensureFolder(getParentDir(targetPath));
+        const local = this.app.vault.getAbstractFileByPath(targetPath);
+        const isMd = targetPath.toLowerCase().endsWith('.md');
+        if (isMd) {
+          const noteData = await this.api(`/api/note?path=${encodeURIComponent(targetPath)}`);
+          if (local instanceof TFile) {
+            await this.app.vault.modify(local, noteData.content);
+            this.setMeta(targetPath, local.stat.mtime, noteData.mtimeMs || Date.now(), local.stat.size, noteData.hash || null, noteData.currentRev);
+          } else {
+            const created = await this.app.vault.create(targetPath, noteData.content);
+            this.setMeta(targetPath, created.stat.mtime, noteData.mtimeMs || Date.now(), created.stat.size, noteData.hash || null, noteData.currentRev);
+          }
+        } else {
+          const buf = await this.fetchAssetBuffer(targetPath);
+          if (buf) {
+            if (local instanceof TFile) {
+              await this.app.vault.modifyBinary(local, buf);
+              this.setMeta(targetPath, local.stat.mtime, Date.now(), buf.byteLength, null, conflict.currentRev);
+            } else {
+              const created = await this.app.vault.createBinary(targetPath, buf);
+              this.setMeta(targetPath, created.stat.mtime, Date.now(), buf.byteLength, null, conflict.currentRev);
+            }
+          }
+        }
+        await this.clearConflict(key);
+        new Notice(`✅ 已采用服务器最新版本「${targetPath}」`);
+      }
+      await this.saveSettings();
+    } catch (err) {
+      new Notice(`❌ 采用服务器版本失败: ${err.message}`);
+    } finally {
+      this.suppressEventsUntil = Date.now() + 1200;
+      this.isApplyingRemote = false;
+    }
+  }
+
+  async resolveConflictForceLocal(conflict) {
+    if (!conflict) return;
+    const cType = conflict.conflictType || 'target_modified';
+    const key = conflict.conflictPath || conflict.targetPath;
+    const targetPath = conflict.targetPath || key;
+    try {
+      if (cType === 'folder_modified') {
+        await this.api(`/api/note?path=${encodeURIComponent(key)}&force=1`, { method: 'DELETE' });
+        this.deleteMetaByPrefix(key);
+        await this.clearConflict(key);
+        new Notice(`✅ 已强制按本地删除服务器文件夹「${key}」`);
+        return;
+      }
+
+      if (cType === 'parent_deleted' || cType === 'parent_moved') {
+        const folderSet = new Map();
+        const fileSet = new Map();
+        const rootAf = this.app.vault.getAbstractFileByPath(key);
+        if (rootAf instanceof TFolder) {
+          const { folders, files } = this.collectLocalItemsUnder(rootAf);
+          for (const d of folders) folderSet.set(d.path, d);
+          for (const f of files) fileSet.set(f.path, f);
+        }
+        for (const lp of (conflict.localPaths || [])) {
+          const af = this.app.vault.getAbstractFileByPath(lp);
+          if (!af) continue;
+          const { folders, files } = this.collectLocalItemsUnder(af);
+          for (const d of folders) folderSet.set(d.path, d);
+          for (const f of files) fileSet.set(f.path, f);
+        }
+        const sortedDirs = Array.from(folderSet.values()).sort((a, b) => a.path.split('/').length - b.path.split('/').length);
+        for (const d of sortedDirs) {
+          await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: d.path, force: true, skipSync: true }) });
+        }
+        for (const f of fileSet.values()) {
+          if (f.extension === 'md') {
+            await this.pushNote(f, true, true, true);
+          } else {
+            await this.uploadBinaryFile(f, true, false, { force: true });
+          }
+        }
+        await this.api('/api/sync', { method: 'POST' }).catch(() => {});
+        await this.clearConflict(key);
+        await this.saveSettings();
+        new Notice(`✅ 已强制重建并上传本地内容至新版本「${key}」`);
+        return;
+      }
+
+      const af = this.app.vault.getAbstractFileByPath(targetPath);
+      if (af instanceof TFolder) {
+        await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: af.path, force: true, skipSync: false }) });
+      } else if (af instanceof TFile) {
+        if (af.extension === 'md') {
+          await this.pushNote(af, true, false, true);
+        } else {
+          await this.uploadBinaryFile(af, false, false, { force: true });
+        }
+      }
+      await this.clearConflict(key);
+      await this.saveSettings();
+      new Notice(`✅ 已强制以本地版本上传「${targetPath}」`);
+    } catch (err) {
+      new Notice(`❌ 强制上传失败: ${err.message}`);
+    }
+  }
+
+  async resolveConflictSaveCopy(conflict) {
+    const targetPath = conflict.targetPath || conflict.conflictPath;
+    const af = this.app.vault.getAbstractFileByPath(targetPath);
+    if (!(af instanceof TFile)) return;
+    const ext = af.extension ? `.${af.extension}` : '';
+    const base = ext ? targetPath.slice(0, -ext.length) : targetPath;
+    const stamp = new Date().toISOString().slice(11, 19).replace(/:/g, '');
+    const copyPath = `${base} (冲突副本 ${stamp})${ext}`;
+    this.isApplyingRemote = true;
+    try {
+      if (af.extension === 'md') {
+        const text = await this.app.vault.read(af);
+        await this.app.vault.create(copyPath, text);
+      } else {
+        const buf = await this.app.vault.readBinary(af);
+        await this.app.vault.createBinary(copyPath, buf);
+      }
+    } finally {
+      this.isApplyingRemote = false;
+    }
+    await this.resolveConflictUseServer(conflict);
+    new Notice(`📄 已另存冲突副本「${copyPath}」`);
   }
 
   deleteMetaByPrefix(relPath) {
@@ -876,8 +1703,14 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     if (f && !this.canWritePath(f.path)) {
       lockTag = ' 🔒只读/受限';
     }
+    const conflictCount = this.getPendingConflictList().length;
+    const failureCount = this.getPendingFailureList().length;
+    const totalIssues = conflictCount + failureCount;
+    const issueTag = totalIssues > 0
+      ? (failureCount > 0 && conflictCount > 0 ? ` ⚠️${totalIssues}异常` : (conflictCount > 0 ? ` ⚠️${conflictCount}冲突` : ` ⚠️${failureCount}失败`))
+      : '';
     const roleTag = this.user.role === 'admin' ? '管理员' : this.user.role === 'editor' ? '可写' : '只读';
-    this.statusBarEl.setText(`本地KB: ${this.user.displayName}[${roleTag}]${lockTag}`);
+    this.statusBarEl.setText(`本地KB: ${this.user.displayName}[${roleTag}]${lockTag}${issueTag}`);
   }
 
   async refreshSession() {
@@ -1089,6 +1922,9 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       this.settings.boundPortalUrl = probe.targetUrl;
       this.settings.sessionCookie = probe.cookie;
       this.settings.syncedMeta = {};
+      this.settings.pendingConflicts = {};
+      this.settings.pendingFailures = {};
+      this.settings.lastSyncRev = null;
       this.knownHashes.clear();
       this.user = probe.user;
       await this.saveSettings();
@@ -1108,11 +1944,15 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       const scope = this.settings.syncScope || 'all';
       const data = await this.api(`/api/tree?scope=${encodeURIComponent(scope)}`, { skipSwitchGuard: true });
       const { folders: remoteFolders, files: remoteFiles } = this.flattenRemoteTree(data.tree);
+      const serverRev = Number.isInteger(data.currentRev) ? data.currentRev : 0;
 
       // 4. Pull entire new server vault
-      const res = await this.pullAllRemoteForSwitch(remoteFolders, remoteFiles);
+      const res = await this.pullAllRemoteForSwitch(remoteFolders, remoteFiles, serverRev);
       pulled = res.pulled;
       pullFailed = res.pullFailed;
+      if (pullFailed === 0) {
+        this.settings.lastSyncRev = serverRev;
+      }
       await this.saveSettings();
 
       const extra = [];
@@ -1131,7 +1971,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     }
   }
 
-  async pullAllRemoteForSwitch(remoteFolders, remoteFiles) {
+  async pullAllRemoteForSwitch(remoteFolders, remoteFiles, serverRev = null) {
     let pulled = 0;
     let pullFailed = 0;
     const sortedDirs = Array.from(remoteFolders).sort((a, b) => a.split('/').length - b.split('/').length);
@@ -1147,12 +1987,13 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         const isMd = rfPath.toLowerCase().endsWith('.md');
         if (isMd) {
           const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`, { skipSwitchGuard: true });
+          const revVal = Number.isInteger(noteData.currentRev) ? noteData.currentRev : serverRev;
           if (local instanceof TFile) {
             await this.app.vault.modify(local, noteData.content);
-            this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+            this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, revVal);
           } else {
             const created = await this.app.vault.create(rfPath, noteData.content);
-            this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+            this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, revVal);
           }
           pulled++;
         } else {
@@ -1163,10 +2004,10 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           }
           if (local instanceof TFile) {
             await this.app.vault.modifyBinary(local, buf);
-            this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size);
+            this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size, null, serverRev);
           } else {
             const created = await this.app.vault.createBinary(rfPath, buf);
-            this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size);
+            this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size, null, serverRev);
           }
           pulled++;
         }
@@ -1194,6 +2035,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     const origin = getOriginHeader(base);
     const headers = {
       'Content-Type': 'application/json',
+      'X-Client-Source': getClientSource(),
       'Origin': origin,
       'Referer': `${origin}/`,
       ...(opts.headers || {})
@@ -1220,7 +2062,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     return data;
   }
 
-  async uploadBinaryFile(file, skipSync = false, retried = false) {
+  async uploadBinaryFile(file, skipSync = false, retried = false, opts = {}) {
     if (this.isServerSwitchPending()) {
       throw new Error('服务器地址已变更，请先完成切换确认后再上传');
     }
@@ -1230,13 +2072,20 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     const buf = await this.app.vault.readBinary(file);
     const headers = {
       'Content-Type': 'application/octet-stream',
+      'X-Client-Source': getClientSource(),
       'Origin': origin,
       'Referer': `${origin}/`
     };
     if (this.settings.sessionCookie) headers.Cookie = this.settings.sessionCookie;
-    const qs = `path=${encodeURIComponent(file.path)}${skipSync ? '&skipSync=1' : ''}`;
+    const baseRev = opts.force ? null : this.getBaseRevForPath(file.path);
+    const parts = [`path=${encodeURIComponent(file.path)}`];
+    if (skipSync) parts.push('skipSync=1');
+    if (opts.force) parts.push('force=1');
+    if (baseRev !== null) parts.push(`baseRev=${encodeURIComponent(baseRev)}`);
+    const baseHash = opts.force ? null : this.knownHashes.get(file.path);
+    if (baseHash) parts.push(`baseHash=${encodeURIComponent(baseHash)}`);
     const res = await requestUrl({
-      url: `${base}/api/file?${qs}`,
+      url: `${base}/api/file?${parts.join('&')}`,
       method: 'PUT',
       headers,
       body: buf,
@@ -1244,18 +2093,19 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     });
     if (res.status === 401 && !retried && !this.isServerSwitchPending() && this.settings.username && this.settings.password) {
       const ok = await this.login(true);
-      if (ok) return this.uploadBinaryFile(file, skipSync, true);
+      if (ok) return this.uploadBinaryFile(file, skipSync, true, opts);
     }
     const data = res.json || {};
     if (res.status < 200 || res.status >= 300) {
       const msg = res.status === 404
         ? '服务端版本较旧，不支持原路径上传图片/附件，请更新并重启知识库服务端'
-        : (data.error || `HTTP ${res.status}`);
+        : (data.message || data.error || `HTTP ${res.status}`);
       const err = new Error(msg);
       err.status = res.status;
+      err.data = data;
       throw err;
     }
-    this.setMeta(file.path, file.stat.mtime, data.mtimeMs || Date.now(), data.size != null ? data.size : file.stat.size, data.hash || null);
+    this.setMeta(file.path, file.stat.mtime, data.mtimeMs || Date.now(), data.size != null ? data.size : file.stat.size, data.hash || null, Number.isInteger(data.rev) ? data.rev : null);
     return data;
   }
 
@@ -1382,9 +2232,19 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     if (!(await this.ensureLoggedIn(silent))) return;
     this.syncing = true;
     let pulled = 0;
+    let removedLocal = 0;
     let pushedFiles = 0;
     let pushedFolders = 0;
     let failed = 0;
+    const detectedConflicts = [];
+    const rememberConflict = (data, localPaths = null) => {
+      const entry = this.registerConflict(data, localPaths);
+      if (entry && !detectedConflicts.some(x => x.conflictPath === entry.conflictPath)) {
+        detectedConflicts.push(entry);
+      }
+      return entry;
+    };
+
     try {
       const canWrite = this.user.role === 'admin' || this.user.role === 'editor';
       if (canWrite) {
@@ -1393,21 +2253,143 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       const scope = this.settings.syncScope || 'all';
       const data = await this.api(`/api/tree?scope=${encodeURIComponent(scope)}`);
       const { folders: remoteFolders, files: remoteFiles } = this.flattenRemoteTree(data.tree);
+      const serverRev = Number.isInteger(data.currentRev) ? data.currentRev : 0;
 
-      // 1. Pull missing remote folders & missing/newer remote files
+      // 0. Reconcile incremental revision log (deletes & moves) since lastSyncRev
+      let logChangesOk = true;
+      const hadCursor = Number.isInteger(this.settings.lastSyncRev) && this.settings.lastSyncRev >= 0;
+      const logDeletedFolders = new Map(); // folderPath -> latest entry
+      const logDeletedFiles = new Map();   // filePath -> latest entry
+      const logMovedAway = new Map();      // fromPath -> latest entry
+      const logModifiedFiles = new Map();  // filePath -> latest entry
+
+      if (hadCursor && serverRev > this.settings.lastSyncRev) {
+        try {
+          const chData = await this.api(`/api/history/changes?sinceRev=${encodeURIComponent(this.settings.lastSyncRev)}&scope=${encodeURIComponent(scope)}`);
+          const changes = Array.isArray(chData.changes) ? chData.changes : [];
+          for (const ch of changes) {
+            if (ch.fromPath) {
+              logMovedAway.set(ch.fromPath, ch);
+              logDeletedFolders.delete(ch.fromPath);
+              logDeletedFiles.delete(ch.fromPath);
+            }
+            if (ch.action === 'delete') {
+              if (ch.kind === 'folder') logDeletedFolders.set(ch.path, ch);
+              else logDeletedFiles.set(ch.path, ch);
+              logModifiedFiles.delete(ch.path);
+              logMovedAway.delete(ch.path);
+            } else if (ch.action === 'create' || ch.action === 'restore' || ch.action === 'edit' || ch.action === 'sync') {
+              if (ch.kind === 'folder') {
+                logDeletedFolders.delete(ch.path);
+                logMovedAway.delete(ch.path);
+              } else {
+                logDeletedFiles.delete(ch.path);
+                logMovedAway.delete(ch.path);
+                logModifiedFiles.set(ch.path, ch);
+              }
+            } else if (ch.action === 'move' || ch.action === 'rename') {
+              if (ch.kind === 'folder') logDeletedFolders.delete(ch.path);
+              else logDeletedFiles.delete(ch.path);
+              logMovedAway.delete(ch.path);
+            }
+          }
+        } catch {
+          logChangesOk = false;
+        }
+      }
+
+      const isLocalFileUntouched = f => {
+        const meta = this.settings.syncedMeta[f.path];
+        if (!meta) return false;
+        return Math.abs(f.stat.mtime - meta.lm) <= 2000 && f.stat.size === meta.sz;
+      };
+
+      // Apply server deletions/moves safely or raise conflicts if local diverged
       this.isApplyingRemote = true;
       try {
+        // Handle deleted & moved folders first (top-down so parent wins)
+        const dirEvents = [];
+        for (const [dPath, entry] of logDeletedFolders.entries()) {
+          if (!remoteFolders.has(dPath)) dirEvents.push({ dPath, entry, cType: 'parent_deleted' });
+        }
+        for (const [dPath, entry] of logMovedAway.entries()) {
+          if (entry.kind === 'folder' && !remoteFolders.has(dPath)) dirEvents.push({ dPath, entry, cType: 'parent_moved' });
+        }
+        dirEvents.sort((a, b) => a.dPath.split('/').length - b.dPath.split('/').length);
+
+        for (const ev of dirEvents) {
+          const localNode = this.app.vault.getAbstractFileByPath(ev.dPath);
+          if (!(localNode instanceof TFolder)) continue;
+          const { folders, files } = this.collectLocalItemsUnder(localNode);
+          const dirtyFiles = files.filter(f => !isLocalFileUntouched(f));
+          if (dirtyFiles.length === 0) {
+            for (const f of files) {
+              await this.app.vault.delete(f, true).catch(() => {});
+              this.deleteMetaByPrefix(f.path);
+              removedLocal++;
+            }
+            folders.sort((a, b) => b.path.split('/').length - a.path.split('/').length);
+            for (const d of folders) {
+              await this.app.vault.delete(d, true).catch(() => {});
+              this.deleteMetaByPrefix(d.path);
+            }
+            this.deleteMetaByPrefix(ev.dPath);
+          } else {
+            const actionLabel = ev.cType === 'parent_deleted' ? '删除' : `移动/重命名为「${ev.entry.path}」`;
+            rememberConflict({
+              conflictType: ev.cType,
+              conflictPath: ev.dPath,
+              targetPath: dirtyFiles[0].path,
+              message: `文件夹「${ev.dPath}」已被 ${ev.entry.author || '其他成员'} ${actionLabel}（版本 #${ev.entry.rev}），但你本地有新增或修改的文件`,
+              serverEntry: ev.entry,
+              currentRev: serverRev
+            }, dirtyFiles.map(f => f.path));
+          }
+        }
+
+        // Handle deleted & moved files
+        const fileEvents = [];
+        for (const [fPath, entry] of logDeletedFiles.entries()) {
+          if (!remoteFiles.has(fPath)) fileEvents.push({ fPath, entry, cType: 'target_deleted' });
+        }
+        for (const [fPath, entry] of logMovedAway.entries()) {
+          if (entry.kind !== 'folder' && !remoteFiles.has(fPath)) fileEvents.push({ fPath, entry, cType: 'target_moved' });
+        }
+        for (const ev of fileEvents) {
+          if (this.findActiveConflictForPath(ev.fPath)) continue;
+          const localNode = this.app.vault.getAbstractFileByPath(ev.fPath);
+          if (!(localNode instanceof TFile)) continue;
+          if (isLocalFileUntouched(localNode)) {
+            await this.app.vault.delete(localNode, true).catch(() => {});
+            this.deleteMetaByPrefix(ev.fPath);
+            removedLocal++;
+          } else {
+            const actionLabel = ev.cType === 'target_deleted' ? '删除' : `移动/重命名为「${ev.entry.path}」`;
+            rememberConflict({
+              conflictType: ev.cType,
+              conflictPath: ev.fPath,
+              targetPath: ev.fPath,
+              message: `「${ev.fPath}」已被 ${ev.entry.author || '其他成员'} ${actionLabel}（版本 #${ev.entry.rev}），但你本地仍有修改`,
+              serverEntry: ev.entry,
+              currentRev: serverRev
+            }, [ev.fPath]);
+          }
+        }
+
+        // 1. Pull missing remote folders & missing/newer remote files (skip conflicted paths)
         const sortedRemoteDirs = Array.from(remoteFolders).sort((a, b) => a.split('/').length - b.split('/').length);
         for (const dir of sortedRemoteDirs) {
+          if (this.findActiveConflictForPath(dir)) continue;
           if (!this.app.vault.getAbstractFileByPath(dir)) {
             await this.ensureFolder(dir);
           }
         }
         for (const [rfPath, rf] of remoteFiles.entries()) {
+          if (this.findActiveConflictForPath(rfPath)) continue;
           const local = this.app.vault.getAbstractFileByPath(rfPath);
           const meta = this.settings.syncedMeta[rfPath];
           const isMd = rfPath.toLowerCase().endsWith('.md');
-          const remoteChanged = !meta || Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz;
+          const remoteChanged = !meta || logModifiedFiles.has(rfPath) || Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz;
 
           if (!(local instanceof TFile)) {
             const parentDir = getParentDir(rfPath);
@@ -1415,13 +2397,13 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
             if (isMd) {
               const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
               const created = await this.app.vault.create(rfPath, noteData.content);
-              this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+              this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? serverRev);
               pulled++;
             } else {
               const buf = await this.fetchAssetBuffer(rfPath);
               if (buf) {
                 const created = await this.app.vault.createBinary(rfPath, buf);
-                this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size);
+                this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size, null, serverRev);
                 pulled++;
               }
             }
@@ -1436,33 +2418,76 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
                   await this.app.vault.modify(local, noteData.content);
                   pulled++;
                 }
-                this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+                this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? serverRev);
               } else {
                 const buf = await this.fetchAssetBuffer(rfPath);
                 if (buf) {
                   await this.app.vault.modifyBinary(local, buf);
-                  this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size);
+                  this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size, null, serverRev);
                   pulled++;
                 }
               }
+            } else if (remoteChanged && localChanged && meta) {
+              // True concurrent edit conflict!
+              const srvEntry = logModifiedFiles.get(rfPath) || null;
+              if (isMd) {
+                const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+                const curText = await this.app.vault.read(local);
+                if (curText === noteData.content) {
+                  this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? serverRev);
+                } else {
+                  rememberConflict({
+                    conflictType: 'target_modified',
+                    conflictPath: rfPath,
+                    targetPath: rfPath,
+                    message: `「${rfPath}」在本地与服务端同时被修改，请对比版本历史后决定`,
+                    serverEntry: srvEntry,
+                    serverContent: noteData.content,
+                    serverMtimeMs: noteData.mtimeMs || rf.mtimeMs,
+                    serverHash: noteData.hash || null,
+                    currentRev: noteData.currentRev ?? serverRev
+                  }, [rfPath]);
+                }
+              } else {
+                rememberConflict({
+                  conflictType: 'target_modified',
+                  conflictPath: rfPath,
+                  targetPath: rfPath,
+                  message: `文件「${rfPath}」在本地与服务端同时被修改，请确认覆盖或采用服务器版本`,
+                  serverEntry: srvEntry,
+                  currentRev: serverRev
+                }, [rfPath]);
+              }
             } else if (!meta && Math.abs(local.stat.mtime - rf.mtimeMs) > 2000) {
-              // Never synced before: pull if remote is newer
-              if (rf.mtimeMs > local.stat.mtime) {
-                if (isMd) {
-                  const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
-                  const curText = await this.app.vault.read(local);
-                  if (curText !== noteData.content) {
-                    await this.app.vault.modify(local, noteData.content);
-                    pulled++;
-                  }
-                  this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
-                } else if (local.stat.size !== rf.size) {
-                  const buf = await this.fetchAssetBuffer(rfPath);
-                  if (buf) {
-                    await this.app.vault.modifyBinary(local, buf);
-                    this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size);
-                    pulled++;
-                  }
+              // Never synced before: pull if remote is newer, or raise conflict if content diverges when cursor exists
+              if (isMd) {
+                const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+                const curText = await this.app.vault.read(local);
+                if (curText === noteData.content) {
+                  this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? serverRev);
+                } else if (hadCursor) {
+                  rememberConflict({
+                    conflictType: 'target_exists',
+                    conflictPath: rfPath,
+                    targetPath: rfPath,
+                    message: `本地与服务端都存在未同步过的「${rfPath}」且内容不同`,
+                    serverEntry: logModifiedFiles.get(rfPath) || null,
+                    serverContent: noteData.content,
+                    serverMtimeMs: noteData.mtimeMs || rf.mtimeMs,
+                    serverHash: noteData.hash || null,
+                    currentRev: noteData.currentRev ?? serverRev
+                  }, [rfPath]);
+                } else if (rf.mtimeMs > local.stat.mtime) {
+                  await this.app.vault.modify(local, noteData.content);
+                  this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? serverRev);
+                  pulled++;
+                }
+              } else if (local.stat.size !== rf.size && rf.mtimeMs > local.stat.mtime) {
+                const buf = await this.fetchAssetBuffer(rfPath);
+                if (buf) {
+                  await this.app.vault.modifyBinary(local, buf);
+                  this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size, null, serverRev);
+                  pulled++;
                 }
               }
             }
@@ -1472,23 +2497,23 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         this.isApplyingRemote = false;
       }
 
-      // 2. Push local-only folders/files & locally modified files (when writable)
+      // 2. Push local-only folders/files & locally modified files (skipping conflicted paths)
       if (canWrite && this.settings.autoPushChanges) {
         const localFoldersToPush = [];
         const localFilesToPush = [];
         const walkLocal = node => {
           if (!node || this.isIgnoredPath(node.path)) return;
           if (node instanceof TFolder) {
-            if (node.path && this.isInSyncScope(node.path, true) && this.canWritePath(node.path, true) && !remoteFolders.has(node.path)) {
+            if (node.path && this.isInSyncScope(node.path, true) && this.canWritePath(node.path, true) && !remoteFolders.has(node.path) && !this.findActiveConflictForPath(node.path)) {
               localFoldersToPush.push(node.path);
             }
             for (const c of (node.children || [])) walkLocal(c);
           } else if (node instanceof TFile) {
             if (!this.isInSyncScope(node.path, false) || !this.canWritePath(node.path, false)) return;
+            if (this.findActiveConflictForPath(node.path)) return;
             const rf = remoteFiles.get(node.path);
             const meta = this.settings.syncedMeta[node.path];
             if (!rf) {
-              // Skip untouched files that were previously synced and later deleted on server
               const untouchedSinceSync = meta && Math.abs(node.stat.mtime - meta.lm) <= 2000 && node.stat.size === meta.sz;
               if (!untouchedSinceSync) {
                 localFilesToPush.push({ file: node, isNew: true, remote: null });
@@ -1503,29 +2528,51 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
             }
           }
         };
-        walkLocal(this.app.vault.getRoot());
+        const root = this.app.vault.getRoot();
+        for (const child of (root.children || [])) walkLocal(child);
 
         localFoldersToPush.sort((a, b) => a.split('/').length - b.split('/').length);
         for (const dirPath of localFoldersToPush) {
+          if (this.findActiveConflictForPath(dirPath)) continue;
           try {
-            await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: dirPath, skipSync: true }) });
+            const baseRev = this.getBaseRevForPath(dirPath);
+            await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: dirPath, baseRev, skipSync: true }) });
+            this.clearFailure(dirPath);
             pushedFolders++;
-          } catch {
-            failed++;
+          } catch (err) {
+            if (err.status === 409 && err.data && err.data.error === 'conflict') {
+              rememberConflict(err.data, [dirPath]);
+            } else {
+              this.registerFailure(dirPath, 'mkdir', err);
+              failed++;
+            }
           }
         }
         for (const item of localFilesToPush) {
+          if (this.findActiveConflictForPath(item.file.path)) continue;
           try {
             if (item.file.extension === 'md') {
-              const ok = await this.pushNote(item.file, item.isNew, true);
-              if (ok) pushedFiles++;
+              const ok = await this.pushNote(item.file, false, true, true);
+              if (ok) {
+                this.clearFailure(item.file.path);
+                pushedFiles++;
+              } else if (this.findActiveConflictForPath(item.file.path)) {
+                rememberConflict(this.findActiveConflictForPath(item.file.path), [item.file.path]);
+              } else if (this.settings.pendingFailures && this.settings.pendingFailures[item.file.path]) {
+                failed++;
+              }
             } else {
               await this.uploadBinaryFile(item.file, true);
+              this.clearFailure(item.file.path);
               pushedFiles++;
             }
           } catch (err) {
-            failed++;
-            if (!silent) new Notice(`上传失败「${item.file.path}」: ${err.message}`);
+            if (err.status === 409 && err.data && err.data.error === 'conflict') {
+              rememberConflict(err.data, [item.file.path]);
+            } else {
+              this.registerFailure(item.file.path, 'push', err);
+              failed++;
+            }
           }
         }
         if (pushedFolders > 0 || pushedFiles > 0) {
@@ -1533,10 +2580,24 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         }
       }
 
+      if (logChangesOk && serverRev >= 0) {
+        this.settings.lastSyncRev = Math.max(this.settings.lastSyncRev || 0, serverRev);
+      }
       await this.saveSettings();
-      if (!silent) {
-        const failTxt = failed > 0 ? `，失败 ${failed} 项` : '';
-        new Notice(`🔄 双向同步完成（拉取 ${pulled} 项，上传 ${pushedFiles} 项，新建目录 ${pushedFolders} 个${failTxt}）`);
+      this.updateStatusBar();
+
+      const totalIssues = this.getAllSyncIssues().length;
+      if (detectedConflicts.length > 0 || failed > 0) {
+        if (!silent) {
+          this.presentSyncIssues();
+        } else {
+          new Notice(`⚠️ 双向同步有 ${totalIssues} 项冲突/失败，点击状态栏查看并勾选处理`);
+        }
+      } else if (!silent) {
+        const extra = [];
+        if (removedLocal > 0) extra.push(`同步删除 ${removedLocal} 项`);
+        if (totalIssues > 0) extra.push(`待处理异常 ${totalIssues} 项`);
+        new Notice(`🔄 双向同步完成（拉取 ${pulled} 项，上传 ${pushedFiles} 项，新建目录 ${pushedFolders} 个${extra.length ? '，' + extra.join('，') : ''}）`);
       }
     } catch (err) {
       if (!silent) new Notice('❌ 同步失败: ' + err.message);
@@ -1558,6 +2619,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           await this.ensureFolder(dir);
         }
       }
+      const serverRev = Number.isInteger(data.currentRev) ? data.currentRev : null;
       for (const [rfPath, rf] of remoteFiles.entries()) {
         const local = this.app.vault.getAbstractFileByPath(rfPath);
         const isMd = rfPath.toLowerCase().endsWith('.md');
@@ -1565,17 +2627,18 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           const needsFetch = !(local instanceof TFile) || Math.abs(local.stat.mtime - rf.mtimeMs) > 2000;
           if (needsFetch) {
             const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+            const revVal = Number.isInteger(noteData.currentRev) ? noteData.currentRev : serverRev;
             if (local instanceof TFile) {
               const curText = await this.app.vault.read(local);
               if (curText !== noteData.content) {
                 await this.app.vault.modify(local, noteData.content);
                 updatedCount++;
               }
-              this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+              this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, revVal);
             } else {
               await this.ensureFolder(getParentDir(rfPath));
               const created = await this.app.vault.create(rfPath, noteData.content);
-              this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+              this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, revVal);
               updatedCount++;
             }
           }
@@ -1584,7 +2647,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           if (buf) {
             await this.ensureFolder(getParentDir(rfPath));
             const created = await this.app.vault.createBinary(rfPath, buf);
-            this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size);
+            this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size, null, serverRev);
             updatedCount++;
           }
         }
@@ -1618,12 +2681,12 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
             new Notice(`🔒 服务端无「${file.name}」，且当前账号无写入权限`);
             return;
           }
-          const ok = await this.pushNote(file, true, false);
+          const ok = await this.pushNote(file, false, false);
           if (ok) new Notice(`⬆️ 已上传新笔记「${file.name}」并触发 WebDAV 同步`);
           return;
         }
         if (localText === remoteNote.content) {
-          this.setMeta(file.path, file.stat.mtime, remoteNote.mtimeMs, file.stat.size, remoteNote.hash || null);
+          this.setMeta(file.path, file.stat.mtime, remoteNote.mtimeMs, file.stat.size, remoteNote.hash || null, remoteNote.currentRev);
           await this.saveSettings();
           new Notice(`✅ 「${file.name}」已是最新，无需同步`);
           return;
@@ -1636,7 +2699,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           this.isApplyingRemote = true;
           try {
             await this.app.vault.modify(file, remoteNote.content);
-            this.setMeta(file.path, file.stat.mtime, remoteNote.mtimeMs, file.stat.size, remoteNote.hash || null);
+            this.setMeta(file.path, file.stat.mtime, remoteNote.mtimeMs, file.stat.size, remoteNote.hash || null, remoteNote.currentRev);
             await this.saveSettings();
             new Notice(`⬇️ 已从服务端拉取更新「${file.name}」`);
           } finally {
@@ -1648,6 +2711,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         }
       } else {
         const treeData = await this.api('/api/tree?scope=all');
+        const serverRev = Number.isInteger(treeData.currentRev) ? treeData.currentRev : null;
         const { files: remoteFiles } = this.flattenRemoteTree(treeData.tree);
         const rf = remoteFiles.get(file.path);
         if (!rf) {
@@ -1669,13 +2733,23 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           await this.uploadBinaryFile(file, false);
           await this.saveSettings();
           new Notice(`⬆️ 已上传更新「${file.name}」至服务端与 WebDAV`);
+        } else if (canWrite && localChanged && remoteChanged) {
+          const c = this.registerConflict({
+            conflictType: 'target_modified',
+            conflictPath: file.path,
+            targetPath: file.path,
+            message: `文件「${file.path}」在本地与服务端同时被修改，请结合版本历史确认`,
+            currentRev: serverRev
+          }, [file.path]);
+          await this.saveSettings();
+          if (c) new ConflictModal(this, c).open();
         } else {
           const buf = await this.fetchAssetBuffer(file.path);
           if (buf) {
             this.isApplyingRemote = true;
             try {
               await this.app.vault.modifyBinary(file, buf);
-              this.setMeta(file.path, file.stat.mtime, rf.mtimeMs, rf.size);
+              this.setMeta(file.path, file.stat.mtime, rf.mtimeMs, rf.size, null, serverRev);
               await this.saveSettings();
               new Notice(`⬇️ 已从服务端拉取更新「${file.name}」`);
             } finally {
@@ -1685,7 +2759,13 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         }
       }
     } catch (err) {
-      new Notice(`❌ 同步「${file.name}」失败: ${err.message}`);
+      if (err.status === 409 && err.data && err.data.error === 'conflict') {
+        const c = this.registerConflict(err.data, [file.path]);
+        await this.saveSettings();
+        if (c) new ConflictModal(this, c).open();
+      } else {
+        new Notice(`❌ 同步「${file.name}」失败: ${err.message}`);
+      }
     }
   }
 
@@ -1717,21 +2797,40 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
 
       const { folders: localFolders, files: localFiles } = this.collectLocalItemsUnder(folder);
 
+      const existingDirConflict = this.findActiveConflictForPath(prefix);
+      if (existingDirConflict) {
+        new ConflictModal(this, existingDirConflict).open();
+        return;
+      }
+
+      const detectedConflicts = [];
+      const addDirConflict = (data, paths) => {
+        const c = this.registerConflict(data, paths);
+        if (c && !detectedConflicts.some(x => x.conflictPath === c.conflictPath)) detectedConflicts.push(c);
+      };
+
       // 1. Push local folders missing on server
       localFolders.sort((a, b) => a.path.split('/').length - b.path.split('/').length);
       for (const d of localFolders) {
-        if (remoteFolders.has(d.path)) continue;
+        if (remoteFolders.has(d.path) || this.findActiveConflictForPath(d.path)) continue;
         if (!this.canWritePath(d.path, true)) { skippedNoPerm++; continue; }
         try {
-          await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: d.path, skipSync: true }) });
+          await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: d.path, baseRev: this.getBaseRevForPath(d.path), skipSync: true }) });
+          this.clearFailure(d.path);
           createdDirs++;
-        } catch {
-          failed++;
+        } catch (err) {
+          if (err.status === 409 && err.data && err.data.error === 'conflict') {
+            addDirConflict(err.data, [d.path]);
+          } else {
+            this.registerFailure(d.path, 'mkdir', err);
+            failed++;
+          }
         }
       }
 
       // 2. Push missing or locally changed files (both .md and binary/images)
       for (const f of localFiles) {
+        if (this.findActiveConflictForPath(f.path)) continue;
         const rf = remoteFiles.get(f.path);
         const canWriteF = this.canWritePath(f.path, false);
         const meta = this.settings.syncedMeta[f.path];
@@ -1739,15 +2838,27 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           if (!canWriteF) { skippedNoPerm++; continue; }
           try {
             if (f.extension === 'md') {
-              const ok = await this.pushNote(f, true, true);
-              if (ok) uploaded++;
+              const ok = await this.pushNote(f, false, true, true);
+              if (ok) {
+                this.clearFailure(f.path);
+                uploaded++;
+              } else {
+                const c = this.findActiveConflictForPath(f.path);
+                if (c) addDirConflict(c, [f.path]);
+                else if (this.settings.pendingFailures && this.settings.pendingFailures[f.path]) failed++;
+              }
             } else {
               await this.uploadBinaryFile(f, true);
+              this.clearFailure(f.path);
               uploaded++;
             }
           } catch (err) {
-            failed++;
-            new Notice(`上传失败「${f.name}」: ${err.message}`);
+            if (err.status === 409 && err.data && err.data.error === 'conflict') {
+              addDirConflict(err.data, [f.path]);
+            } else {
+              this.registerFailure(f.path, 'push', err);
+              failed++;
+            }
           }
         } else {
           const localChanged = meta ? (Math.abs(f.stat.mtime - meta.lm) > 2000 || f.stat.size !== meta.sz) : (f.stat.mtime > rf.mtimeMs + 2000);
@@ -1755,28 +2866,44 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           if (canWriteF && localChanged && !remoteChanged) {
             try {
               if (f.extension === 'md') {
-                const ok = await this.pushNote(f, false, true);
-                if (ok) uploaded++;
+                const ok = await this.pushNote(f, false, true, true);
+                if (ok) {
+                  this.clearFailure(f.path);
+                  uploaded++;
+                } else {
+                  const c = this.findActiveConflictForPath(f.path);
+                  if (c) addDirConflict(c, [f.path]);
+                  else if (this.settings.pendingFailures && this.settings.pendingFailures[f.path]) failed++;
+                }
               } else {
                 await this.uploadBinaryFile(f, true);
+                this.clearFailure(f.path);
                 uploaded++;
               }
-            } catch {
-              failed++;
+            } catch (err) {
+              if (err.status === 409 && err.data && err.data.error === 'conflict') {
+                addDirConflict(err.data, [f.path]);
+              } else {
+                this.registerFailure(f.path, 'push', err);
+                failed++;
+              }
             }
           }
         }
       }
 
       // 3. Pull missing or remotely changed folders & files under this folder
+      const dirServerRev = Number.isInteger(treeData.currentRev) ? treeData.currentRev : null;
       this.isApplyingRemote = true;
       try {
         for (const dir of Array.from(remoteFolders).sort((a, b) => a.split('/').length - b.split('/').length)) {
+          if (this.findActiveConflictForPath(dir)) continue;
           if (!this.app.vault.getAbstractFileByPath(dir)) {
             await this.ensureFolder(dir);
           }
         }
         for (const [rfPath, rf] of remoteFiles.entries()) {
+          if (this.findActiveConflictForPath(rfPath)) continue;
           const local = this.app.vault.getAbstractFileByPath(rfPath);
           const meta = this.settings.syncedMeta[rfPath];
           const isMd = rfPath.toLowerCase().endsWith('.md');
@@ -1786,13 +2913,13 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
             if (isMd) {
               const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
               const created = await this.app.vault.create(rfPath, noteData.content);
-              this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+              this.setMeta(rfPath, created.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? dirServerRev);
               pulled++;
             } else {
               const buf = await this.fetchAssetBuffer(rfPath);
               if (buf) {
                 const created = await this.app.vault.createBinary(rfPath, buf);
-                this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size);
+                this.setMeta(rfPath, created.stat.mtime, rf.mtimeMs, rf.size, null, dirServerRev);
                 pulled++;
               }
             }
@@ -1806,12 +2933,12 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
                   await this.app.vault.modify(local, noteData.content);
                   pulled++;
                 }
-                this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null);
+                this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? dirServerRev);
               } else {
                 const buf = await this.fetchAssetBuffer(rfPath);
                 if (buf) {
                   await this.app.vault.modifyBinary(local, buf);
-                  this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size);
+                  this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size, null, dirServerRev);
                   pulled++;
                 }
               }
@@ -1826,9 +2953,13 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         await this.api('/api/sync', { method: 'POST' }).catch(() => {});
       }
       await this.saveSettings();
+      if (detectedConflicts.length > 0 || failed > 0) {
+        this.presentSyncIssues();
+      }
       const extra = [];
       if (skippedNoPerm > 0) extra.push(`无权限跳过 ${skippedNoPerm} 项`);
       if (failed > 0) extra.push(`失败 ${failed} 项`);
+      if (detectedConflicts.length > 0) extra.push(`冲突 ${detectedConflicts.length} 项`);
       new Notice(`✅ 文件夹「${folder.name}」同步完成（新建目录 ${createdDirs}，上传 ${uploaded}，拉取 ${pulled}${extra.length ? '，' + extra.join('，') : ''}）`);
     } catch (err) {
       new Notice(`❌ 同步文件夹「${folder.name}」失败: ${err.message}`);
@@ -1852,51 +2983,52 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         await this.pushNote(file, false, false);
         await this.saveSettings();
       } else {
+        if (this.findActiveConflictForPath(file.path)) return;
         try {
           await this.uploadBinaryFile(file, false);
           await this.saveSettings();
         } catch (err) {
-          new Notice(`上传文件「${file.name}」失败: ${err.message}`);
+          if (err.status === 409 && err.data && err.data.error === 'conflict') {
+            const c = this.registerConflict(err.data, [file.path]);
+            await this.saveSettings();
+            if (c) new ConflictModal(this, c).open();
+          } else {
+            this.registerFailure(file.path, 'push', err);
+            await this.saveSettings();
+            this.presentSyncIssues([`failure:${file.path}`]);
+            new Notice(`上传文件「${file.name}」失败: ${err.message}`);
+          }
         }
       }
     }, 1200));
   }
 
-  async pushNote(file, force = false, skipSync = false) {
+  async pushNote(file, force = false, skipSync = false, suppressModal = false) {
     if (this.isServerSwitchPending()) return false;
+    if (!force && this.findActiveConflictForPath(file.path)) return false;
     try {
       const content = await this.app.vault.read(file);
       const baseHash = force ? undefined : this.knownHashes.get(file.path);
+      const baseRev = force ? undefined : this.getBaseRevForPath(file.path);
       const res = await this.api('/api/note', {
         method: 'PUT',
-        body: JSON.stringify({ path: file.path, content, baseHash, force, skipSync })
+        body: JSON.stringify({ path: file.path, content, baseHash, baseRev, force, skipSync })
       });
-      this.setMeta(file.path, file.stat.mtime, res.mtimeMs || Date.now(), res.size != null ? res.size : file.stat.size, res.hash || null);
+      this.setMeta(file.path, file.stat.mtime, res.mtimeMs || Date.now(), res.size != null ? res.size : file.stat.size, res.hash || null, Number.isInteger(res.rev) ? res.rev : null);
       return true;
     } catch (err) {
-      if (err.status === 409 && err.data && err.data.serverContent != null) {
-        new ConflictModal(this.app, file.path, err.data.serverContent, async choice => {
-          if (choice === 'force') {
-            const ok = await this.pushNote(file, true, false);
-            if (ok) {
-              await this.saveSettings();
-              new Notice('✅ 已强制覆盖服务器版本');
-            }
-          } else {
-            this.isApplyingRemote = true;
-            try {
-              await this.app.vault.modify(file, err.data.serverContent);
-              this.setMeta(file.path, file.stat.mtime, err.data.serverMtimeMs || Date.now(), file.stat.size, err.data.serverHash || null);
-              await this.saveSettings();
-              new Notice('✅ 已恢复为服务器最新版本');
-            } finally {
-              this.isApplyingRemote = false;
-            }
-          }
-        }).open();
+      if (err.status === 409 && err.data && err.data.error === 'conflict') {
+        const conflictEntry = this.registerConflict(err.data, [file.path]);
+        await this.saveSettings();
+        if (!suppressModal && conflictEntry) {
+          new ConflictModal(this, conflictEntry).open();
+        }
         return false;
       } else {
-        new Notice('上传笔记失败: ' + err.message);
+        this.registerFailure(file.path, 'push', err);
+        if (!suppressModal) {
+          this.presentSyncIssues([`failure:${file.path}`]);
+        }
         return false;
       }
     }
@@ -1943,49 +3075,81 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     let skipped = 0;
     let failed = 0;
     let lastError = '';
+    const detectedConflicts = [];
+    const addConflict = (data, paths) => {
+      const c = this.registerConflict(data, paths);
+      if (c && !detectedConflicts.some(x => x.conflictPath === c.conflictPath)) detectedConflicts.push(c);
+    };
 
     try {
       const sortedFolders = Array.from(folderMap.values()).sort((a, b) => a.path.split('/').length - b.path.split('/').length);
       for (const d of sortedFolders) {
         if (!this.canWritePath(d.path, true)) { skipped++; continue; }
+        const existingC = this.findActiveConflictForPath(d.path);
+        if (existingC) { addConflict(existingC, [d.path]); continue; }
         try {
-          await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: d.path, skipSync: true }) });
+          await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: d.path, baseRev: this.getBaseRevForPath(d.path), skipSync: true }) });
           okFolders++;
         } catch (err) {
-          failed++;
-          lastError = err.message;
+          if (err.status === 409 && err.data && err.data.error === 'conflict') {
+            addConflict(err.data, [d.path]);
+          } else {
+            this.registerFailure(d.path, 'mkdir', err);
+            failed++;
+            lastError = err.message;
+          }
         }
       }
 
       const allFiles = Array.from(fileMap.values());
       for (const f of allFiles) {
         if (!this.canWritePath(f.path, false)) { skipped++; continue; }
+        const existingC = this.findActiveConflictForPath(f.path);
+        if (existingC) { addConflict(existingC, [f.path]); continue; }
         try {
           if (f.extension === 'md') {
-            const ok = await this.pushNote(f, true, true);
-            if (ok) okMd++;
+            const ok = await this.pushNote(f, false, true, true);
+            if (ok) { this.clearFailure(f.path); okMd++; }
+            else {
+              const c = this.findActiveConflictForPath(f.path);
+              if (c) addConflict(c, [f.path]);
+              else if (this.settings.pendingFailures && this.settings.pendingFailures[f.path]) failed++;
+            }
           } else {
             await this.uploadBinaryFile(f, true);
+            this.clearFailure(f.path);
             okBin++;
           }
         } catch (err) {
-          failed++;
-          lastError = err.message;
+          if (err.status === 409 && err.data && err.data.error === 'conflict') {
+            addConflict(err.data, [f.path]);
+          } else {
+            this.registerFailure(f.path, 'push', err);
+            failed++;
+            lastError = err.message;
+          }
         }
       }
 
       if (okFolders > 0 || okMd > 0 || okBin > 0) {
         await this.api('/api/sync', { method: 'POST' }).catch(() => {});
         await this.saveSettings();
+      } else if (detectedConflicts.length > 0 || failed > 0) {
+        await this.saveSettings();
+      }
+
+      if (detectedConflicts.length > 0 || failed > 0) {
+        this.presentSyncIssues();
       }
 
       const total = okFolders + okMd + okBin;
-      if (total > 1 || okBin > 0 || failed > 0 || skipped > 0) {
+      if (total > 1 || okBin > 0 || failed > 0 || skipped > 0 || detectedConflicts.length > 0) {
         const parts = [];
         if (okFolders > 0) parts.push(`文件夹 ${okFolders} 个`);
         if (okMd > 0) parts.push(`笔记 ${okMd} 篇`);
         if (okBin > 0) parts.push(`图片/附件 ${okBin} 个`);
         if (skipped > 0) parts.push(`无权限跳过 ${skipped} 项`);
+        if (detectedConflicts.length > 0) parts.push(`版本冲突 ${detectedConflicts.length} 项`);
         if (failed > 0) parts.push(`失败 ${failed} 项${lastError ? `(${lastError})` : ''}`);
         new Notice(`📤 自动同步新建/拖入内容：${parts.join('、')}`);
       }
@@ -2000,37 +3164,60 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
   async onLocalDelete(file) {
     if (this.isLocalEventSuppressed() || !this.settings.autoPushChanges || !this.user) return;
     if (this.isIgnoredPath(file.path)) return;
+    if (this.findActiveConflictForPath(file.path)) return;
     const isDir = file instanceof TFolder;
     if (!this.canWritePath(file.path, isDir)) {
       new Notice(`🔒 当前账号无权删除「${file.path}」，服务器保留原文件`);
       return;
     }
     try {
-      await this.api(`/api/note?path=${encodeURIComponent(file.path)}`, { method: 'DELETE' });
+      const baseRev = this.getBaseRevForPath(file.path);
+      const qs = `path=${encodeURIComponent(file.path)}${baseRev !== null ? `&baseRev=${encodeURIComponent(baseRev)}` : ''}`;
+      await this.api(`/api/note?${qs}`, { method: 'DELETE' });
       this.deleteMetaByPrefix(file.path);
       await this.saveSettings();
     } catch (err) {
-      new Notice(`删除同步失败「${file.path}」: ${err.message}`);
+      if (err.status === 409 && err.data && err.data.error === 'conflict') {
+        const c = this.registerConflict(err.data, [file.path]);
+        await this.saveSettings();
+        if (c) new ConflictModal(this, c).open();
+      } else {
+        this.registerFailure(file.path, 'delete', err);
+        await this.saveSettings();
+        this.presentSyncIssues([`failure:${file.path}`]);
+        new Notice(`删除同步失败「${file.path}」: ${err.message}`);
+      }
     }
   }
 
   async onLocalRename(file, oldPath) {
     if (this.isLocalEventSuppressed() || !this.settings.autoPushChanges || !this.user) return;
     if (this.isIgnoredPath(file.path) || this.isIgnoredPath(oldPath)) return;
+    if (this.findActiveConflictForPath(oldPath) || this.findActiveConflictForPath(file.path)) return;
     const isDir = file instanceof TFolder;
     if (!this.canWritePath(oldPath, isDir) || !this.canWritePath(file.path, isDir)) {
       new Notice('🔒 当前账号无权移动或重命名受限目录内容');
       return;
     }
     try {
+      const baseRev = this.getBaseRevForPath(oldPath);
       await this.api('/api/move', {
         method: 'POST',
-        body: JSON.stringify({ fromPath: oldPath, toPath: file.path })
+        body: JSON.stringify({ fromPath: oldPath, toPath: file.path, baseRev })
       });
       this.renameMetaByPrefix(oldPath, file.path);
       await this.saveSettings();
     } catch (err) {
-      new Notice(`移动/重命名同步失败: ${err.message}`);
+      if (err.status === 409 && err.data && err.data.error === 'conflict') {
+        const c = this.registerConflict(err.data, [file.path]);
+        await this.saveSettings();
+        if (c) new ConflictModal(this, c).open();
+      } else {
+        this.registerFailure(file.path, 'move', err, { fromPath: oldPath });
+        await this.saveSettings();
+        this.presentSyncIssues([`failure:${file.path}`]);
+        new Notice(`移动/重命名同步失败: ${err.message}`);
+      }
     }
   }
 };
