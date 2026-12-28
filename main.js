@@ -49,8 +49,12 @@ function formatHistorySummary(entry) {
   return `${revTxt}${entry.author || 'system'} · ${actTxt}${kindTxt}「${pathTxt}」· ${timeTxt} (${formatSourceLabel(entry.source)})`;
 }
 
+function normalizeVaultPath(relPath) {
+  return String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
 function getAncestorPaths(relPath) {
-  const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const clean = normalizeVaultPath(relPath);
   if (!clean) return [];
   const parts = clean.split('/').filter(Boolean);
   const out = [];
@@ -58,6 +62,84 @@ function getAncestorPaths(relPath) {
     out.push(parts.slice(0, i).join('/'));
   }
   return out;
+}
+
+class SyncProgressBar {
+  constructor(plugin, title, silent = false) {
+    this.plugin = plugin;
+    this.title = title || '双向同步中';
+    this.silent = Boolean(silent);
+    this.pct = 0;
+    this.notice = null;
+    this.titleEl = null;
+    this.pctEl = null;
+    this.fillEl = null;
+    this.detailEl = null;
+    this.closed = false;
+
+    if (!this.silent) {
+      try {
+        this.notice = new Notice('', 0);
+        const host = this.notice && (this.notice.messageEl || this.notice.noticeEl);
+        if (host && typeof host.empty === 'function' && typeof host.createDiv === 'function') {
+          host.empty();
+          const wrap = host.createDiv({ cls: 'cskb-progress-wrap' });
+          const head = wrap.createDiv({ cls: 'cskb-progress-head' });
+          this.titleEl = head.createSpan({ text: this.title, cls: 'cskb-progress-title' });
+          this.pctEl = head.createSpan({ text: '0%', cls: 'cskb-progress-pct' });
+          const track = wrap.createDiv({ cls: 'cskb-progress-track' });
+          this.fillEl = track.createDiv({ cls: 'cskb-progress-fill' });
+          this.detailEl = wrap.createDiv({ text: '准备中...', cls: 'cskb-progress-detail' });
+        }
+      } catch {
+        this.notice = null;
+      }
+    }
+    this.update(0, '准备中...', 0, 0);
+  }
+
+  update(percent, detail = '', done = 0, total = 0) {
+    if (this.closed) return;
+    const clamped = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+    this.pct = Math.max(this.pct, clamped);
+    if (this.pctEl) this.pctEl.textContent = `${this.pct}%`;
+    if (this.fillEl && this.fillEl.style) this.fillEl.style.width = `${this.pct}%`;
+    if (this.detailEl && detail) this.detailEl.textContent = detail;
+    if (this.plugin && typeof this.plugin.setSyncStatusProgress === 'function') {
+      const countTxt = total > 0 ? ` (${done}/${total})` : '';
+      this.plugin.setSyncStatusProgress(`同步中 ${this.pct}%${countTxt}`);
+    }
+  }
+
+  finish(summary, level = 'done') {
+    if (this.closed) return;
+    this.closed = true;
+    this.pct = 100;
+    if (this.plugin && typeof this.plugin.setSyncStatusProgress === 'function') {
+      this.plugin.setSyncStatusProgress(null);
+    }
+    if (this.pctEl) this.pctEl.textContent = '100%';
+    if (this.fillEl) {
+      if (this.fillEl.style) this.fillEl.style.width = '100%';
+      if (this.fillEl.classList) {
+        this.fillEl.classList.remove('is-done', 'is-warn', 'is-error');
+        this.fillEl.classList.add(level === 'error' ? 'is-error' : (level === 'warn' ? 'is-warn' : 'is-done'));
+      }
+    }
+    if (this.titleEl) {
+      this.titleEl.textContent = level === 'error' ? '❌ 同步失败' : (level === 'warn' ? '⚠️ 同步完成（有待处理项）' : '✅ 同步完成');
+    }
+    if (this.detailEl && summary) this.detailEl.textContent = summary;
+
+    if (this.notice && typeof this.notice.hide === 'function') {
+      const delay = level === 'done' ? 3000 : 5000;
+      setTimeout(() => {
+        try { this.notice.hide(); } catch {}
+      }, delay);
+    } else if (!this.silent && summary) {
+      new Notice(summary);
+    }
+  }
 }
 
 const SCOPE_LABELS = {
@@ -1392,6 +1474,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     this.suppressEventsUntil = 0;
     this.switchModalOpen = false;
     this.syncing = false;
+    this.syncProgressText = '';
     this.flushingCreates = false;
     this.knownHashes = new Map();
     for (const [k, v] of Object.entries(this.settings.syncedMeta)) {
@@ -2153,8 +2236,17 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     return this.isPathAllowed(relPath, isDir);
   }
 
+  setSyncStatusProgress(text) {
+    this.syncProgressText = text || '';
+    this.updateStatusBar();
+  }
+
   updateStatusBar() {
     if (!this.statusBarEl) return;
+    if (this.syncProgressText) {
+      this.statusBarEl.setText(`本地KB: ${this.syncProgressText}`);
+      return;
+    }
     if (this.isServerSwitchPending()) {
       this.statusBarEl.setText('本地KB: 待切换服务器');
       return;
@@ -2432,6 +2524,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       this.suppressEventsUntil = Date.now() + 2000;
       this.isApplyingRemote = false;
       this.syncing = false;
+    this.syncProgressText = '';
       this.updateStatusBar();
     }
   }
@@ -2680,11 +2773,12 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     const files = new Map();
     const walk = list => {
       for (const n of (list || [])) {
+        const cleanPath = normalizeVaultPath(n && n.path);
         if (n.type === 'folder') {
-          folders.add(n.path);
+          if (cleanPath) folders.add(cleanPath);
           walk(n.children);
-        } else if (n.type === 'file') {
-          files.set(n.path, n);
+        } else if (n.type === 'file' && cleanPath) {
+          files.set(cleanPath, { ...n, path: cleanPath });
         }
       }
     };
@@ -2692,14 +2786,58 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     return { folders, files };
   }
 
+  collectAllLocalNodes() {
+    const folderMap = new Map();
+    const fileMap = new Map();
+    const addNode = node => {
+      if (!node) return;
+      const cleanPath = normalizeVaultPath(node.path);
+      if (!cleanPath || this.isIgnoredPath(cleanPath)) return;
+      const isDir = (node instanceof TFolder) || (Array.isArray(node.children) && !(node instanceof TFile));
+      const isFile = (node instanceof TFile) || (!Array.isArray(node.children) && node.stat && typeof node.extension === 'string');
+      if (isDir) {
+        if (!folderMap.has(cleanPath)) folderMap.set(cleanPath, { node, path: cleanPath });
+      } else if (isFile) {
+        if (!fileMap.has(cleanPath)) fileMap.set(cleanPath, { node, path: cleanPath });
+      }
+    };
+
+    if (typeof this.app.vault.getAllLoadedFiles === 'function') {
+      for (const node of (this.app.vault.getAllLoadedFiles() || [])) {
+        addNode(node);
+      }
+    }
+    const root = typeof this.app.vault.getRoot === 'function' ? this.app.vault.getRoot() : null;
+    if (root) {
+      const walk = node => {
+        if (!node) return;
+        addNode(node);
+        for (const c of (node.children || [])) walk(c);
+      };
+      for (const child of (root.children || [])) walk(child);
+    }
+    return {
+      folders: Array.from(folderMap.values()),
+      files: Array.from(fileMap.values())
+    };
+  }
+
   async syncNow(silent = false) {
-    if (this.syncing) return;
+    if (this.syncing) {
+      if (!silent) {
+        new Notice(`⏳ 当前正在同步中${this.syncProgressText ? `（${this.syncProgressText}）` : ''}，请稍候`);
+      }
+      return;
+    }
     if (!(await this.ensureLoggedIn(silent))) return;
     this.syncing = true;
+    const progress = new SyncProgressBar(this, '🔄 双向同步整个知识库', silent);
     let pulled = 0;
     let removedLocal = 0;
     let pushedFiles = 0;
     let pushedFolders = 0;
+    let skippedOutOfScope = 0;
+    let skippedNoPerm = 0;
     let failed = 0;
     const detectedConflicts = [];
     const rememberConflict = (data, localPaths = null) => {
@@ -2712,15 +2850,19 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
 
     try {
       const canWrite = this.user.role === 'admin' || this.user.role === 'editor';
+      const shouldPush = canWrite && (!silent || this.settings.autoPushChanges);
+      progress.update(5, '正在刷新服务端与 WebDAV 状态...');
       if (canWrite) {
         await this.api('/api/sync', { method: 'POST' }).catch(() => {});
       }
       const scope = this.settings.syncScope || 'all';
+      progress.update(10, '正在获取服务端目录树...');
       const data = await this.api(`/api/tree?scope=${encodeURIComponent(scope)}`);
       const { folders: remoteFolders, files: remoteFiles } = this.flattenRemoteTree(data.tree);
       const serverRev = Number.isInteger(data.currentRev) ? data.currentRev : 0;
 
       // 0. Reconcile incremental revision log (deletes & moves) since lastSyncRev
+      progress.update(15, '正在检查历史版本变更日志...');
       let logChangesOk = true;
       const hadCursor = Number.isInteger(this.settings.lastSyncRev) && this.settings.lastSyncRev >= 0;
       const logDeletedFolders = new Map(); // folderPath -> latest entry
@@ -2843,13 +2985,27 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
 
         // 1. Pull missing remote folders & missing/newer remote files (skip conflicted paths)
         const sortedRemoteDirs = Array.from(remoteFolders).sort((a, b) => a.split('/').length - b.split('/').length);
+        const remoteEntries = Array.from(remoteFiles.entries());
+        const pullTotal = sortedRemoteDirs.length + remoteEntries.length;
+        let pullDone = 0;
+        const reportPull = label => {
+          const ratio = pullTotal > 0 ? pullDone / pullTotal : 1;
+          const pct = 18 + ratio * 34; // 18% -> 52%
+          progress.update(pct, `检查/拉取远端 (${pullDone}/${pullTotal})：${label}`, pullDone, pullTotal);
+        };
+        if (pullTotal > 0) progress.update(18, `开始检查远端内容 (0/${pullTotal})...`, 0, pullTotal);
+
         for (const dir of sortedRemoteDirs) {
+          pullDone++;
+          reportPull(dir);
           if (this.findActiveConflictForPath(dir)) continue;
           if (!this.app.vault.getAbstractFileByPath(dir)) {
             await this.ensureFolder(dir);
           }
         }
-        for (const [rfPath, rf] of remoteFiles.entries()) {
+        for (const [rfPath, rf] of remoteEntries) {
+          pullDone++;
+          reportPull(rfPath);
           if (this.findActiveConflictForPath(rfPath)) continue;
           const local = this.app.vault.getAbstractFileByPath(rfPath);
           const meta = this.settings.syncedMeta[rfPath];
@@ -2963,46 +3119,62 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       }
 
       // 2. Push local-only folders/files & locally modified files (skipping conflicted paths)
-      if (canWrite && this.settings.autoPushChanges) {
-        const localFoldersToPush = [];
+      if (shouldPush) {
+        progress.update(55, '正在扫描本地新增/修改的文件夹与文件...');
+        const localFolderSet = new Set();
         const localFilesToPush = [];
-        const walkLocal = node => {
-          if (!node || this.isIgnoredPath(node.path)) return;
-          if (node instanceof TFolder) {
-            if (node.path && this.isInSyncScope(node.path, true) && this.canWritePath(node.path, true) && !remoteFolders.has(node.path) && !this.findActiveConflictForPath(node.path)) {
-              localFoldersToPush.push(node.path);
+        const { folders: allLocalFolders, files: allLocalFiles } = this.collectAllLocalNodes();
+
+        for (const fEntry of allLocalFiles) {
+          const file = fEntry.node;
+          const filePath = fEntry.path;
+          if (!this.isInSyncScope(filePath, false)) { skippedOutOfScope++; continue; }
+          if (!this.canWritePath(filePath, false)) { skippedNoPerm++; continue; }
+          if (this.findActiveConflictForPath(filePath)) continue;
+          const rf = remoteFiles.get(filePath);
+          const meta = this.settings.syncedMeta[filePath];
+          if (!rf) {
+            const untouchedSinceSync = meta && Math.abs(file.stat.mtime - meta.lm) <= 2000 && file.stat.size === meta.sz;
+            if (!untouchedSinceSync) {
+              localFilesToPush.push({ file, path: filePath, isNew: true, remote: null });
+              for (const anc of getAncestorPaths(filePath)) {
+                if (!remoteFolders.has(anc) && this.isInSyncScope(anc, true) && this.canWritePath(anc, true) && !this.findActiveConflictForPath(anc)) {
+                  localFolderSet.add(anc);
+                }
+              }
             }
-            for (const c of (node.children || [])) walkLocal(c);
-          } else if (node instanceof TFile) {
-            if (!this.isInSyncScope(node.path, false) || !this.canWritePath(node.path, false)) return;
-            if (this.findActiveConflictForPath(node.path)) return;
-            const rf = remoteFiles.get(node.path);
-            const meta = this.settings.syncedMeta[node.path];
-            if (!rf) {
-              const untouchedSinceSync = meta && Math.abs(node.stat.mtime - meta.lm) <= 2000 && node.stat.size === meta.sz;
-              if (!untouchedSinceSync) {
-                localFilesToPush.push({ file: node, isNew: true, remote: null });
-              }
-            } else {
-              const localChanged = meta
-                ? (Math.abs(node.stat.mtime - meta.lm) > 2000 || node.stat.size !== meta.sz)
-                : (node.stat.mtime > rf.mtimeMs + 2000);
-              if (localChanged) {
-                localFilesToPush.push({ file: node, isNew: false, remote: rf });
-              }
+          } else {
+            const localChanged = meta
+              ? (Math.abs(file.stat.mtime - meta.lm) > 2000 || file.stat.size !== meta.sz)
+              : (file.stat.mtime > rf.mtimeMs + 2000);
+            if (localChanged) {
+              localFilesToPush.push({ file, path: filePath, isNew: false, remote: rf });
             }
           }
-        };
-        const root = this.app.vault.getRoot();
-        for (const child of (root.children || [])) walkLocal(child);
+        }
 
-        localFoldersToPush.sort((a, b) => a.split('/').length - b.split('/').length);
+        for (const dEntry of allLocalFolders) {
+          const dirPath = dEntry.path;
+          if (remoteFolders.has(dirPath)) continue;
+          if (!this.isInSyncScope(dirPath, true)) { skippedOutOfScope++; continue; }
+          if (!this.canWritePath(dirPath, true)) { skippedNoPerm++; continue; }
+          if (this.findActiveConflictForPath(dirPath)) continue;
+          localFolderSet.add(dirPath);
+        }
+
+        const localFoldersToPush = Array.from(localFolderSet).sort((a, b) => a.split('/').length - b.split('/').length);
+        const pushTotal = localFoldersToPush.length + localFilesToPush.length;
+        let pushDone = 0;
+
         for (const dirPath of localFoldersToPush) {
+          pushDone++;
+          progress.update(58 + (pushTotal > 0 ? (pushDone / pushTotal) * 35 : 35), `创建远端目录 (${pushDone}/${pushTotal})：${dirPath}`, pushDone, pushTotal);
           if (this.findActiveConflictForPath(dirPath)) continue;
           try {
             const baseRev = this.getBaseRevForPath(dirPath);
             await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: dirPath, baseRev, skipSync: true }) });
             this.clearFailure(dirPath);
+            remoteFolders.add(dirPath);
             pushedFolders++;
           } catch (err) {
             if (err.status === 409 && err.data && err.data.error === 'conflict') {
@@ -3014,33 +3186,38 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           }
         }
         for (const item of localFilesToPush) {
-          if (this.findActiveConflictForPath(item.file.path)) continue;
+          pushDone++;
+          progress.update(58 + (pushTotal > 0 ? (pushDone / pushTotal) * 35 : 35), `上传文件 (${pushDone}/${pushTotal})：${item.path}`, pushDone, pushTotal);
+          if (this.findActiveConflictForPath(item.path)) continue;
           try {
             if (item.file.extension === 'md') {
               const ok = await this.pushNote(item.file, false, true, true);
               if (ok) {
-                this.clearFailure(item.file.path);
+                this.clearFailure(item.path);
+                for (const anc of getAncestorPaths(item.path)) this.clearFailure(anc);
                 pushedFiles++;
-              } else if (this.findActiveConflictForPath(item.file.path)) {
-                rememberConflict(this.findActiveConflictForPath(item.file.path), [item.file.path]);
-              } else if (this.settings.pendingFailures && this.settings.pendingFailures[item.file.path]) {
+              } else if (this.findActiveConflictForPath(item.path)) {
+                rememberConflict(this.findActiveConflictForPath(item.path), [item.path]);
+              } else if (this.settings.pendingFailures && this.settings.pendingFailures[item.path]) {
                 failed++;
               }
             } else {
               await this.uploadBinaryFile(item.file, true);
-              this.clearFailure(item.file.path);
+              this.clearFailure(item.path);
+              for (const anc of getAncestorPaths(item.path)) this.clearFailure(anc);
               pushedFiles++;
             }
           } catch (err) {
             if (err.status === 409 && err.data && err.data.error === 'conflict') {
-              rememberConflict(err.data, [item.file.path]);
+              rememberConflict(err.data, [item.path]);
             } else {
-              this.registerFailure(item.file.path, 'push', err);
+              this.registerFailure(item.path, 'push', err);
               failed++;
             }
           }
         }
         if (pushedFolders > 0 || pushedFiles > 0) {
+          progress.update(95, '正在触发服务端 WebDAV 同步...');
           await this.api('/api/sync', { method: 'POST' }).catch(() => {});
         }
       }
@@ -3052,22 +3229,32 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       this.updateStatusBar();
 
       const totalIssues = this.getAllSyncIssues().length;
+      const scopeEmptyHint = (scope === 'personal' && (this.user.personalFolders || []).length === 0)
+        || (scope === 'public' && (this.user.publicFolders || []).length === 0);
+      const extra = [];
+      if (removedLocal > 0) extra.push(`同步删除 ${removedLocal} 项`);
+      if (skippedOutOfScope > 0) extra.push(`超出同步范围跳过 ${skippedOutOfScope} 项`);
+      if (skippedNoPerm > 0) extra.push(`无权限跳过 ${skippedNoPerm} 项`);
+      if (totalIssues > 0) extra.push(`待处理异常 ${totalIssues} 项`);
+      if (scopeEmptyHint) extra.push(`当前「${SCOPE_LABELS[scope]}」未配置目录，建议切回「全部有权限目录」`);
+
+      const summary = `拉取 ${pulled} 项，上传 ${pushedFiles} 项，新建目录 ${pushedFolders} 个${extra.length ? '，' + extra.join('，') : ''}`;
       if (detectedConflicts.length > 0 || failed > 0) {
+        progress.finish(summary, 'warn');
         if (!silent) {
           this.presentSyncIssues();
         } else {
           new Notice(`⚠️ 双向同步有 ${totalIssues} 项冲突/失败，点击状态栏查看并勾选处理`);
         }
-      } else if (!silent) {
-        const extra = [];
-        if (removedLocal > 0) extra.push(`同步删除 ${removedLocal} 项`);
-        if (totalIssues > 0) extra.push(`待处理异常 ${totalIssues} 项`);
-        new Notice(`🔄 双向同步完成（拉取 ${pulled} 项，上传 ${pushedFiles} 项，新建目录 ${pushedFolders} 个${extra.length ? '，' + extra.join('，') : ''}）`);
+      } else {
+        progress.finish(summary, 'done');
       }
     } catch (err) {
-      if (!silent) new Notice('❌ 同步失败: ' + err.message);
+      progress.finish(`同步失败：${err.message}`, 'error');
     } finally {
       this.syncing = false;
+    this.syncProgressText = '';
+      this.setSyncStatusProgress(null);
     }
   }
 
@@ -3238,20 +3425,27 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     if (!(folder instanceof TFolder)) return;
     if (folder.path === '/' || folder.path === '') return this.syncNow(false);
     if (this.isIgnoredPath(folder.path)) return;
+    if (this.syncing) {
+      new Notice(`⏳ 当前正在同步中${this.syncProgressText ? `（${this.syncProgressText}）` : ''}，请稍候`);
+      return;
+    }
     if (!(await this.ensureLoggedIn(false))) return;
-    const prefix = folder.path;
+    this.syncing = true;
+    const prefix = normalizeVaultPath(folder.path);
     const canWriteFolder = this.canWritePath(prefix, true);
+    const progress = new SyncProgressBar(this, `🔄 双向同步文件夹「${folder.name}」`, false);
     let createdDirs = 0;
     let uploaded = 0;
     let pulled = 0;
     let skippedNoPerm = 0;
     let failed = 0;
 
-    new Notice(`🔄 正在双向同步文件夹「${folder.name}」...`);
     try {
+      progress.update(5, '正在刷新服务端状态...');
       if (this.user.role === 'admin' || this.user.role === 'editor') {
         await this.api('/api/sync', { method: 'POST' }).catch(() => {});
       }
+      progress.update(12, '正在获取远端目录结构...');
       const treeData = await this.api('/api/tree?scope=all');
       const { folders: allRemoteFolders, files: allRemoteFiles } = this.flattenRemoteTree(treeData.tree);
       const remoteFolders = new Set(Array.from(allRemoteFolders).filter(d => d === prefix || d.startsWith(prefix + '/')));
@@ -3264,6 +3458,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
 
       const existingDirConflict = this.findActiveConflictForPath(prefix);
       if (existingDirConflict) {
+        progress.finish(`目录「${prefix}」存在待处理冲突`, 'warn');
         new ConflictModal(this, existingDirConflict).open();
         return;
       }
@@ -3274,14 +3469,24 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         if (c && !detectedConflicts.some(x => x.conflictPath === c.conflictPath)) detectedConflicts.push(c);
       };
 
+      const totalWork = localFolders.length + localFiles.length + remoteFolders.size + remoteFiles.size;
+      let doneWork = 0;
+      const stepProgress = (phase, itemPath) => {
+        doneWork++;
+        const ratio = totalWork > 0 ? doneWork / totalWork : 1;
+        progress.update(15 + ratio * 78, `${phase} (${doneWork}/${totalWork})：${itemPath}`, doneWork, totalWork);
+      };
+
       // 1. Push local folders missing on server
       localFolders.sort((a, b) => a.path.split('/').length - b.path.split('/').length);
       for (const d of localFolders) {
+        stepProgress('检查/创建目录', d.path);
         if (remoteFolders.has(d.path) || this.findActiveConflictForPath(d.path)) continue;
         if (!this.canWritePath(d.path, true)) { skippedNoPerm++; continue; }
         try {
           await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: d.path, baseRev: this.getBaseRevForPath(d.path), skipSync: true }) });
           this.clearFailure(d.path);
+          remoteFolders.add(d.path);
           createdDirs++;
         } catch (err) {
           if (err.status === 409 && err.data && err.data.error === 'conflict') {
@@ -3295,6 +3500,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
 
       // 2. Push missing or locally changed files (both .md and binary/images)
       for (const f of localFiles) {
+        stepProgress('检查/上传文件', f.path);
         if (this.findActiveConflictForPath(f.path)) continue;
         const rf = remoteFiles.get(f.path);
         const canWriteF = this.canWritePath(f.path, false);
@@ -3306,6 +3512,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
               const ok = await this.pushNote(f, false, true, true);
               if (ok) {
                 this.clearFailure(f.path);
+                for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
                 uploaded++;
               } else {
                 const c = this.findActiveConflictForPath(f.path);
@@ -3315,6 +3522,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
             } else {
               await this.uploadBinaryFile(f, true);
               this.clearFailure(f.path);
+              for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
               uploaded++;
             }
           } catch (err) {
@@ -3334,6 +3542,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
                 const ok = await this.pushNote(f, false, true, true);
                 if (ok) {
                   this.clearFailure(f.path);
+                  for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
                   uploaded++;
                 } else {
                   const c = this.findActiveConflictForPath(f.path);
@@ -3343,6 +3552,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
               } else {
                 await this.uploadBinaryFile(f, true);
                 this.clearFailure(f.path);
+                for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
                 uploaded++;
               }
             } catch (err) {
@@ -3362,12 +3572,14 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       this.isApplyingRemote = true;
       try {
         for (const dir of Array.from(remoteFolders).sort((a, b) => a.split('/').length - b.split('/').length)) {
+          stepProgress('拉取目录', dir);
           if (this.findActiveConflictForPath(dir)) continue;
           if (!this.app.vault.getAbstractFileByPath(dir)) {
             await this.ensureFolder(dir);
           }
         }
         for (const [rfPath, rf] of remoteFiles.entries()) {
+          stepProgress('检查/拉取文件', rfPath);
           if (this.findActiveConflictForPath(rfPath)) continue;
           const local = this.app.vault.getAbstractFileByPath(rfPath);
           const meta = this.settings.syncedMeta[rfPath];
@@ -3415,19 +3627,27 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
       }
 
       if (canWriteFolder && (createdDirs > 0 || uploaded > 0)) {
+        progress.update(95, '正在触发服务端 WebDAV 同步...');
         await this.api('/api/sync', { method: 'POST' }).catch(() => {});
       }
       await this.saveSettings();
-      if (detectedConflicts.length > 0 || failed > 0) {
-        this.presentSyncIssues();
-      }
       const extra = [];
       if (skippedNoPerm > 0) extra.push(`无权限跳过 ${skippedNoPerm} 项`);
       if (failed > 0) extra.push(`失败 ${failed} 项`);
       if (detectedConflicts.length > 0) extra.push(`冲突 ${detectedConflicts.length} 项`);
-      new Notice(`✅ 文件夹「${folder.name}」同步完成（新建目录 ${createdDirs}，上传 ${uploaded}，拉取 ${pulled}${extra.length ? '，' + extra.join('，') : ''}）`);
+      const summary = `新建目录 ${createdDirs}，上传 ${uploaded}，拉取 ${pulled}${extra.length ? '，' + extra.join('，') : ''}`;
+      if (detectedConflicts.length > 0 || failed > 0) {
+        progress.finish(summary, 'warn');
+        this.presentSyncIssues();
+      } else {
+        progress.finish(summary, 'done');
+      }
     } catch (err) {
-      new Notice(`❌ 同步文件夹「${folder.name}」失败: ${err.message}`);
+      progress.finish(`同步失败：${err.message}`, 'error');
+    } finally {
+      this.syncing = false;
+    this.syncProgressText = '';
+      this.setSyncStatusProgress(null);
     }
   }
 
@@ -3516,6 +3736,14 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
 
   async flushPendingCreates() {
     if (this.flushingCreates || this.pendingCreates.size === 0) return;
+    if (this.syncing) {
+      if (this.createFlushTimer) clearTimeout(this.createFlushTimer);
+      this.createFlushTimer = setTimeout(() => {
+        this.createFlushTimer = null;
+        this.flushPendingCreates();
+      }, 600);
+      return;
+    }
     if (this.isLocalEventSuppressed() || !this.settings.autoPushChanges || !this.user) {
       this.pendingCreates.clear();
       return;
