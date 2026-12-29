@@ -3552,6 +3552,12 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         if (k.startsWith(prefix + '/')) remoteFiles.set(k, v);
       }
 
+      const dirServerRev = Number.isInteger(treeData.currentRev) ? treeData.currentRev : 0;
+      const isUnderPrefix = rel => {
+        const clean = normalizeVaultPath(rel);
+        return clean === prefix || clean.startsWith(prefix + '/');
+      };
+
       const { folders: localFolders, files: localFiles } = this.collectLocalItemsUnder(folder);
 
       const existingDirConflict = this.findActiveConflictForPath(prefix);
@@ -3567,108 +3573,136 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         if (c && !detectedConflicts.some(x => x.conflictPath === c.conflictPath)) detectedConflicts.push(c);
       };
 
-      const totalWork = localFolders.length + localFiles.length + remoteFolders.size + remoteFiles.size;
+      // 0. Reconcile incremental revision log (deletes & moves) under this folder before pushing
+      progress.update(16, '正在对齐该文件夹的历史版本变更日志...');
+      const hadCursor = Number.isInteger(this.settings.lastSyncRev) && this.settings.lastSyncRev >= 0;
+      const logDeletedFolders = new Map();
+      const logDeletedFiles = new Map();
+      const logMovedAway = new Map();
+      const logModifiedFiles = new Map();
+      if (hadCursor && dirServerRev > this.settings.lastSyncRev) {
+        try {
+          const chData = await this.api(`/api/history/changes?sinceRev=${encodeURIComponent(this.settings.lastSyncRev)}&scope=all`);
+          const changes = Array.isArray(chData.changes) ? chData.changes : [];
+          for (const ch of changes) {
+            const pathMatch = isUnderPrefix(ch.path);
+            const fromMatch = ch.fromPath && isUnderPrefix(ch.fromPath);
+            if (!pathMatch && !fromMatch) continue;
+            if (fromMatch) {
+              logMovedAway.set(ch.fromPath, ch);
+              logDeletedFolders.delete(ch.fromPath);
+              logDeletedFiles.delete(ch.fromPath);
+            }
+            if (!pathMatch) continue;
+            if (ch.action === 'delete') {
+              if (ch.kind === 'folder') logDeletedFolders.set(ch.path, ch);
+              else logDeletedFiles.set(ch.path, ch);
+              logModifiedFiles.delete(ch.path);
+              logMovedAway.delete(ch.path);
+            } else if (ch.action === 'create' || ch.action === 'restore' || ch.action === 'edit' || ch.action === 'sync') {
+              if (ch.kind === 'folder') {
+                logDeletedFolders.delete(ch.path);
+                logMovedAway.delete(ch.path);
+              } else {
+                logDeletedFiles.delete(ch.path);
+                logMovedAway.delete(ch.path);
+                logModifiedFiles.set(ch.path, ch);
+              }
+            } else if (ch.action === 'move' || ch.action === 'rename') {
+              if (ch.kind === 'folder') logDeletedFolders.delete(ch.path);
+              else logDeletedFiles.delete(ch.path);
+              logMovedAway.delete(ch.path);
+            }
+          }
+        } catch {
+          // Non-fatal: continue pulling & rely on baseRev/409 conflict checks when pushing
+        }
+      }
+
+      const isLocalFileUntouched = f => {
+        const meta = this.settings.syncedMeta[f.path];
+        if (!meta) return false;
+        return Math.abs(f.stat.mtime - meta.lm) <= 2000 && f.stat.size === meta.sz;
+      };
+
+      const totalWork = remoteFolders.size + remoteFiles.size + localFolders.length + localFiles.length;
       let doneWork = 0;
       const stepProgress = (phase, itemPath) => {
         doneWork++;
         const ratio = totalWork > 0 ? doneWork / totalWork : 1;
-        progress.update(15 + ratio * 78, `${phase} (${doneWork}/${totalWork})：${itemPath}`, doneWork, totalWork);
+        progress.update(18 + ratio * 75, `${phase} (${doneWork}/${totalWork})：${itemPath}`, doneWork, totalWork);
       };
 
-      // 1. Push local folders missing on server
-      localFolders.sort((a, b) => a.path.split('/').length - b.path.split('/').length);
-      for (const d of localFolders) {
-        stepProgress('检查/创建目录', d.path);
-        if (remoteFolders.has(d.path) || this.findActiveConflictForPath(d.path)) continue;
-        if (!this.canWritePath(d.path, true)) { skippedNoPerm++; continue; }
-        try {
-          await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: d.path, baseRev: this.getBaseRevForPath(d.path), skipSync: true }) });
-          this.clearFailure(d.path);
-          remoteFolders.add(d.path);
-          createdDirs++;
-        } catch (err) {
-          if (err.status === 409 && err.data && err.data.error === 'conflict') {
-            addDirConflict(err.data, [d.path]);
-          } else {
-            this.registerFailure(d.path, 'mkdir', err);
-            failed++;
-          }
-        }
-      }
-
-      // 2. Push missing or locally changed files (both .md and binary/images)
-      for (const f of localFiles) {
-        stepProgress('检查/上传文件', f.path);
-        if (this.findActiveConflictForPath(f.path)) continue;
-        const rf = remoteFiles.get(f.path);
-        const canWriteF = this.canWritePath(f.path, false);
-        const meta = this.settings.syncedMeta[f.path];
-        if (!rf) {
-          if (!canWriteF) { skippedNoPerm++; continue; }
-          try {
-            if (f.extension === 'md') {
-              const ok = await this.pushNote(f, false, true, true);
-              if (ok) {
-                this.clearFailure(f.path);
-                for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
-                uploaded++;
-              } else {
-                const c = this.findActiveConflictForPath(f.path);
-                if (c) addDirConflict(c, [f.path]);
-                else if (this.settings.pendingFailures && this.settings.pendingFailures[f.path]) failed++;
-              }
-            } else {
-              await this.uploadBinaryFile(f, true);
-              this.clearFailure(f.path);
-              for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
-              uploaded++;
-            }
-          } catch (err) {
-            if (err.status === 409 && err.data && err.data.error === 'conflict') {
-              addDirConflict(err.data, [f.path]);
-            } else {
-              this.registerFailure(f.path, 'push', err);
-              failed++;
-            }
-          }
-        } else {
-          const localChanged = meta ? (Math.abs(f.stat.mtime - meta.lm) > 2000 || f.stat.size !== meta.sz) : (f.stat.mtime > rf.mtimeMs + 2000);
-          const remoteChanged = meta ? (Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz) : (rf.mtimeMs > f.stat.mtime + 2000);
-          if (canWriteF && localChanged && !remoteChanged) {
-            try {
-              if (f.extension === 'md') {
-                const ok = await this.pushNote(f, false, true, true);
-                if (ok) {
-                  this.clearFailure(f.path);
-                  for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
-                  uploaded++;
-                } else {
-                  const c = this.findActiveConflictForPath(f.path);
-                  if (c) addDirConflict(c, [f.path]);
-                  else if (this.settings.pendingFailures && this.settings.pendingFailures[f.path]) failed++;
-                }
-              } else {
-                await this.uploadBinaryFile(f, true);
-                this.clearFailure(f.path);
-                for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
-                uploaded++;
-              }
-            } catch (err) {
-              if (err.status === 409 && err.data && err.data.error === 'conflict') {
-                addDirConflict(err.data, [f.path]);
-              } else {
-                this.registerFailure(f.path, 'push', err);
-                failed++;
-              }
-            }
-          }
-        }
-      }
-
-      // 3. Pull missing or remotely changed folders & files under this folder
-      const dirServerRev = Number.isInteger(treeData.currentRev) ? treeData.currentRev : null;
+      let removedLocal = 0;
+      // 1. Apply remote deletes/moves & pull missing or remotely changed folders/files BEFORE uploading
       this.isApplyingRemote = true;
       try {
+        const dirEvents = [];
+        for (const [dPath, entry] of logDeletedFolders.entries()) {
+          if (!remoteFolders.has(dPath)) dirEvents.push({ dPath, entry, cType: 'parent_deleted' });
+        }
+        for (const [dPath, entry] of logMovedAway.entries()) {
+          if (entry.kind === 'folder' && !remoteFolders.has(dPath)) dirEvents.push({ dPath, entry, cType: 'parent_moved' });
+        }
+        dirEvents.sort((a, b) => a.dPath.split('/').length - b.dPath.split('/').length);
+        for (const ev of dirEvents) {
+          const localNode = this.app.vault.getAbstractFileByPath(ev.dPath);
+          if (!(localNode instanceof TFolder)) continue;
+          const { folders: subDirs, files: subFiles } = this.collectLocalItemsUnder(localNode);
+          const dirtyFiles = subFiles.filter(f => !isLocalFileUntouched(f));
+          if (dirtyFiles.length === 0) {
+            for (const f of subFiles) {
+              await this.app.vault.delete(f, true).catch(() => {});
+              this.deleteMetaByPrefix(f.path);
+              removedLocal++;
+            }
+            subDirs.sort((a, b) => b.path.split('/').length - a.path.split('/').length);
+            for (const d of subDirs) {
+              await this.app.vault.delete(d, true).catch(() => {});
+              this.deleteMetaByPrefix(d.path);
+            }
+            this.deleteMetaByPrefix(ev.dPath);
+          } else {
+            const actionLabel = ev.cType === 'parent_deleted' ? '删除' : `移动/重命名为「${ev.entry.path}」`;
+            addDirConflict({
+              conflictType: ev.cType,
+              conflictPath: ev.dPath,
+              targetPath: dirtyFiles[0].path,
+              message: `文件夹「${ev.dPath}」已被 ${ev.entry.author || '其他成员'} ${actionLabel}（版本 #${ev.entry.rev}），但你本地有新增或修改的文件`,
+              serverEntry: ev.entry,
+              currentRev: dirServerRev
+            }, dirtyFiles.map(f => f.path));
+          }
+        }
+
+        const fileEvents = [];
+        for (const [fPath, entry] of logDeletedFiles.entries()) {
+          if (!remoteFiles.has(fPath)) fileEvents.push({ fPath, entry, cType: 'target_deleted' });
+        }
+        for (const [fPath, entry] of logMovedAway.entries()) {
+          if (entry.kind !== 'folder' && !remoteFiles.has(fPath)) fileEvents.push({ fPath, entry, cType: 'target_moved' });
+        }
+        for (const ev of fileEvents) {
+          if (this.findActiveConflictForPath(ev.fPath)) continue;
+          const localNode = this.app.vault.getAbstractFileByPath(ev.fPath);
+          if (!(localNode instanceof TFile)) continue;
+          if (isLocalFileUntouched(localNode)) {
+            await this.app.vault.delete(localNode, true).catch(() => {});
+            this.deleteMetaByPrefix(ev.fPath);
+            removedLocal++;
+          } else {
+            const actionLabel = ev.cType === 'target_deleted' ? '删除' : `移动/重命名为「${ev.entry.path}」`;
+            addDirConflict({
+              conflictType: ev.cType,
+              conflictPath: ev.fPath,
+              targetPath: ev.fPath,
+              message: `「${ev.fPath}」已被 ${ev.entry.author || '其他成员'} ${actionLabel}（版本 #${ev.entry.rev}），但你本地仍有修改`,
+              serverEntry: ev.entry,
+              currentRev: dirServerRev
+            }, [ev.fPath]);
+          }
+        }
+
         for (const dir of Array.from(remoteFolders).sort((a, b) => a.split('/').length - b.split('/').length)) {
           stepProgress('拉取目录', dir);
           if (this.findActiveConflictForPath(dir)) continue;
@@ -3682,7 +3716,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
           const local = this.app.vault.getAbstractFileByPath(rfPath);
           const meta = this.settings.syncedMeta[rfPath];
           const isMd = rfPath.toLowerCase().endsWith('.md');
-          const remoteChanged = !meta || Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz;
+          const remoteChanged = !meta || logModifiedFiles.has(rfPath) || Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz;
           if (!(local instanceof TFile)) {
             await this.ensureFolder(getParentDir(rfPath));
             if (isMd) {
@@ -3700,6 +3734,7 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
             }
           } else {
             const localChanged = !meta || Math.abs(local.stat.mtime - meta.lm) > 2000 || local.stat.size !== meta.sz;
+            if (!localChanged && !remoteChanged) continue;
             if (remoteChanged && !localChanged) {
               if (isMd) {
                 const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
@@ -3717,6 +3752,67 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
                   pulled++;
                 }
               }
+            } else if (remoteChanged && localChanged && meta) {
+              const srvEntry = logModifiedFiles.get(rfPath) || null;
+              if (isMd) {
+                const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+                const curText = await this.app.vault.read(local);
+                if (curText === noteData.content) {
+                  this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? dirServerRev);
+                } else {
+                  addDirConflict({
+                    conflictType: 'target_modified',
+                    conflictPath: rfPath,
+                    targetPath: rfPath,
+                    message: `「${rfPath}」在本地与服务端同时被修改，请对比版本历史后决定`,
+                    serverEntry: srvEntry,
+                    serverContent: noteData.content,
+                    serverMtimeMs: noteData.mtimeMs || rf.mtimeMs,
+                    serverHash: noteData.hash || null,
+                    currentRev: noteData.currentRev ?? dirServerRev
+                  }, [rfPath]);
+                }
+              } else {
+                addDirConflict({
+                  conflictType: 'target_modified',
+                  conflictPath: rfPath,
+                  targetPath: rfPath,
+                  message: `文件「${rfPath}」在本地与服务端同时被修改，请确认覆盖或采用服务器版本`,
+                  serverEntry: srvEntry,
+                  currentRev: dirServerRev
+                }, [rfPath]);
+              }
+            } else if (!meta && Math.abs(local.stat.mtime - rf.mtimeMs) > 2000) {
+              if (isMd) {
+                const noteData = await this.api(`/api/note?path=${encodeURIComponent(rfPath)}`);
+                const curText = await this.app.vault.read(local);
+                if (curText === noteData.content) {
+                  this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? dirServerRev);
+                } else if (hadCursor) {
+                  addDirConflict({
+                    conflictType: 'target_exists',
+                    conflictPath: rfPath,
+                    targetPath: rfPath,
+                    message: `本地与服务端都存在未同步过的「${rfPath}」且内容不同`,
+                    serverEntry: logModifiedFiles.get(rfPath) || null,
+                    serverContent: noteData.content,
+                    serverMtimeMs: noteData.mtimeMs || rf.mtimeMs,
+                    serverHash: noteData.hash || null,
+                    currentRev: noteData.currentRev ?? dirServerRev
+                  }, [rfPath]);
+                } else if (rf.mtimeMs > local.stat.mtime) {
+                  await this.app.vault.modify(local, noteData.content);
+                  this.setMeta(rfPath, local.stat.mtime, noteData.mtimeMs || rf.mtimeMs, rf.size, noteData.hash || null, noteData.currentRev ?? dirServerRev);
+                  pulled++;
+                }
+              } else if (local.stat.size !== rf.size && rf.mtimeMs > local.stat.mtime) {
+                const buf = await this.fetchAssetBuffer(rfPath);
+                if (buf) {
+                  await this.app.vault.modifyBinary(local, buf);
+                  this.setMeta(rfPath, local.stat.mtime, rf.mtimeMs, rf.size, null, dirServerRev);
+                  pulled++;
+                }
+              }
             }
           }
         }
@@ -3724,16 +3820,100 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
         this.isApplyingRemote = false;
       }
 
+      // 2. Push local-only folders (including missing ancestors of local files) & locally new/modified files
+      // Refresh local snapshot after Step 1 deletions/pulls so deleted untouched items are not re-uploaded
+      const { folders: postPullFolders, files: postPullFiles } = this.collectLocalItemsUnder(folder);
+      const localFolderSet = new Set(postPullFolders.map(d => normalizeVaultPath(d.path)).filter(Boolean));
+      const filesToPush = [];
+      for (const f of postPullFiles) {
+        if (this.findActiveConflictForPath(f.path)) continue;
+        const rf = remoteFiles.get(f.path);
+        const meta = this.settings.syncedMeta[f.path];
+        if (!rf) {
+          const untouchedSinceSync = meta && Math.abs(f.stat.mtime - meta.lm) <= 2000 && f.stat.size === meta.sz;
+          if (!untouchedSinceSync) {
+            filesToPush.push({ file: f, isNew: true });
+            for (const anc of getAncestorPaths(f.path)) {
+              if (isUnderPrefix(anc) && !remoteFolders.has(anc) && this.canWritePath(anc, true) && !this.findActiveConflictForPath(anc)) {
+                localFolderSet.add(anc);
+              }
+            }
+          }
+        } else {
+          const localChanged = meta ? (Math.abs(f.stat.mtime - meta.lm) > 2000 || f.stat.size !== meta.sz) : (f.stat.mtime > rf.mtimeMs + 2000);
+          const remoteChanged = meta ? (Math.abs(rf.mtimeMs - meta.rm) > 2000 || rf.size !== meta.sz) : (rf.mtimeMs > f.stat.mtime + 2000);
+          if (localChanged && !remoteChanged) {
+            filesToPush.push({ file: f, isNew: false });
+          }
+        }
+      }
+
+      const sortedLocalFolders = Array.from(localFolderSet).sort((a, b) => a.split('/').length - b.split('/').length);
+      for (const dPath of sortedLocalFolders) {
+        stepProgress('检查/创建目录', dPath);
+        if (remoteFolders.has(dPath) || this.findActiveConflictForPath(dPath)) continue;
+        if (!this.canWritePath(dPath, true)) { skippedNoPerm++; continue; }
+        try {
+          await this.api('/api/folder', { method: 'POST', body: JSON.stringify({ path: dPath, baseRev: this.getBaseRevForPath(dPath), skipSync: true }) });
+          this.clearFailure(dPath);
+          remoteFolders.add(dPath);
+          createdDirs++;
+        } catch (err) {
+          if (err.status === 409 && err.data && err.data.error === 'conflict') {
+            addDirConflict(err.data, [dPath]);
+          } else {
+            this.registerFailure(dPath, 'mkdir', err);
+            failed++;
+          }
+        }
+      }
+
+      for (const item of filesToPush) {
+        const f = item.file;
+        stepProgress('检查/上传文件', f.path);
+        if (this.findActiveConflictForPath(f.path)) continue;
+        if (!this.canWritePath(f.path, false)) { skippedNoPerm++; continue; }
+        try {
+          if (f.extension === 'md') {
+            const ok = await this.pushNote(f, false, true, true);
+            if (ok) {
+              this.clearFailure(f.path);
+              for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
+              uploaded++;
+            } else {
+              const c = this.findActiveConflictForPath(f.path);
+              if (c) addDirConflict(c, [f.path]);
+              else if (this.settings.pendingFailures && this.settings.pendingFailures[f.path]) failed++;
+            }
+          } else {
+            await this.uploadBinaryFile(f, true);
+            this.clearFailure(f.path);
+            for (const anc of getAncestorPaths(f.path)) this.clearFailure(anc);
+            uploaded++;
+          }
+        } catch (err) {
+          if (err.status === 409 && err.data && err.data.error === 'conflict') {
+            addDirConflict(err.data, [f.path]);
+          } else {
+            this.registerFailure(f.path, 'push', err);
+            failed++;
+          }
+        }
+      }
+
       if (canWriteFolder && (createdDirs > 0 || uploaded > 0)) {
         progress.update(95, '正在触发服务端 WebDAV 同步...');
         await this.api('/api/sync', { method: 'POST' }).catch(() => {});
       }
+      // Note: Do NOT advance global this.settings.lastSyncRev here because only `prefix` was reconciled;
+      // leaving the global cursor ensures the next full-vault syncNow() still sees deletions outside `prefix`.
       await this.saveSettings();
       const extra = [];
+      if (removedLocal > 0) extra.push(`同步删除 ${removedLocal} 项`);
       if (skippedNoPerm > 0) extra.push(`无权限跳过 ${skippedNoPerm} 项`);
       if (failed > 0) extra.push(`失败 ${failed} 项`);
       if (detectedConflicts.length > 0) extra.push(`冲突 ${detectedConflicts.length} 项`);
-      const summary = `新建目录 ${createdDirs}，上传 ${uploaded}，拉取 ${pulled}${extra.length ? '，' + extra.join('，') : ''}`;
+      const summary = `拉取 ${pulled} 项，上传 ${uploaded} 项，新建目录 ${createdDirs} 个${extra.length ? '，' + extra.join('，') : ''}`;
       if (detectedConflicts.length > 0 || failed > 0) {
         progress.finish(summary, 'warn');
         this.presentSyncIssues();
