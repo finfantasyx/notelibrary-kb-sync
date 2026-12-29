@@ -522,6 +522,33 @@
   height: auto;
 }
 
+.cskb-floating-progress {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  z-index: 9999;
+  width: 340px;
+  max-width: calc(100vw - 24px);
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  opacity: 1;
+  pointer-events: none;
+  user-select: none;
+  transition: opacity 0.3s ease, transform 0.3s ease;
+}
+
+.cskb-floating-progress.is-hiding {
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+}
+
 .cskb-progress-wrap {
   min-width: 240px;
   max-width: 340px;
@@ -537,6 +564,13 @@
   gap: 8px;
   font-size: 12.5px;
   font-weight: 600;
+}
+
+.cskb-progress-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .cskb-progress-title {
@@ -582,9 +616,19 @@
 }
 
 .cskb-progress-detail {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+@media (max-width: 768px) {
+  .cskb-floating-progress {
+    top: 14px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+  }
 }

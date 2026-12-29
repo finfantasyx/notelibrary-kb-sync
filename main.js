@@ -70,38 +70,101 @@ class SyncProgressBar {
     this.title = title || '双向同步中';
     this.silent = Boolean(silent);
     this.pct = 0;
-    this.notice = null;
+    this.lastDetail = '准备中...';
+    this.rootEl = null;
     this.titleEl = null;
     this.pctEl = null;
     this.fillEl = null;
     this.detailEl = null;
+    this.notice = null;
+    this.hideTimer = null;
+    this.fadeTimer = null;
     this.closed = false;
 
-    if (!this.silent) {
-      try {
-        this.notice = new Notice('', 0);
-        const host = this.notice && (this.notice.messageEl || this.notice.noticeEl);
-        if (host && typeof host.empty === 'function' && typeof host.createDiv === 'function') {
-          host.empty();
-          const wrap = host.createDiv({ cls: 'cskb-progress-wrap' });
-          const head = wrap.createDiv({ cls: 'cskb-progress-head' });
-          this.titleEl = head.createSpan({ text: this.title, cls: 'cskb-progress-title' });
-          this.pctEl = head.createSpan({ text: '0%', cls: 'cskb-progress-pct' });
-          const track = wrap.createDiv({ cls: 'cskb-progress-track' });
-          this.fillEl = track.createDiv({ cls: 'cskb-progress-fill' });
-          this.detailEl = wrap.createDiv({ text: '准备中...', cls: 'cskb-progress-detail' });
-        }
-      } catch {
-        this.notice = null;
+    if (this.plugin) {
+      if (this.plugin.activeProgressBar && this.plugin.activeProgressBar !== this) {
+        this.plugin.activeProgressBar.dispose();
       }
+      this.plugin.activeProgressBar = this;
+    }
+
+    if (!this.silent) {
+      this.mount();
     }
     this.update(0, '准备中...', 0, 0);
+  }
+
+  mount() {
+    if (this.rootEl) {
+      if (this.rootEl.classList) this.rootEl.classList.remove('is-hiding');
+      return;
+    }
+    try {
+      if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
+        const make = (tag, cls, text) => {
+          const el = document.createElement(tag);
+          if (cls) el.className = cls;
+          if (text !== undefined && text !== null) el.textContent = text;
+          return el;
+        };
+        const root = make('div', 'cskb-floating-progress');
+        const head = make('div', 'cskb-progress-head');
+        this.titleEl = make('span', 'cskb-progress-title', this.title);
+        const right = make('span', 'cskb-progress-right');
+        this.pctEl = make('span', 'cskb-progress-pct', `${this.pct}%`);
+        right.appendChild(this.pctEl);
+        head.appendChild(this.titleEl);
+        head.appendChild(right);
+
+        const track = make('div', 'cskb-progress-track');
+        this.fillEl = make('div', 'cskb-progress-fill');
+        this.fillEl.style.width = `${this.pct}%`;
+        track.appendChild(this.fillEl);
+
+        this.detailEl = make('div', 'cskb-progress-detail', this.lastDetail);
+
+        root.appendChild(head);
+        root.appendChild(track);
+        root.appendChild(this.detailEl);
+        document.body.appendChild(root);
+        this.rootEl = root;
+        return;
+      }
+    } catch {
+      this.rootEl = null;
+    }
+    // Fallback for environments without document.body
+    try {
+      this.notice = new Notice('', 600000);
+      const host = this.notice && (this.notice.messageEl || this.notice.noticeEl);
+      if (host && typeof host.empty === 'function' && typeof host.createDiv === 'function') {
+        host.empty();
+        const wrap = host.createDiv({ cls: 'cskb-progress-wrap' });
+        const head = wrap.createDiv({ cls: 'cskb-progress-head' });
+        this.titleEl = head.createSpan({ text: this.title, cls: 'cskb-progress-title' });
+        this.pctEl = head.createSpan({ text: `${this.pct}%`, cls: 'cskb-progress-pct' });
+        const track = wrap.createDiv({ cls: 'cskb-progress-track' });
+        this.fillEl = track.createDiv({ cls: 'cskb-progress-fill' });
+        this.detailEl = wrap.createDiv({ text: this.lastDetail, cls: 'cskb-progress-detail' });
+      }
+    } catch {
+      this.notice = null;
+    }
+  }
+
+  show() {
+    this.silent = false;
+    this.mount();
+    if (this.pctEl) this.pctEl.textContent = `${this.pct}%`;
+    if (this.fillEl && this.fillEl.style) this.fillEl.style.width = `${this.pct}%`;
+    if (this.detailEl && this.lastDetail) this.detailEl.textContent = this.lastDetail;
   }
 
   update(percent, detail = '', done = 0, total = 0) {
     if (this.closed) return;
     const clamped = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
     this.pct = Math.max(this.pct, clamped);
+    if (detail) this.lastDetail = detail;
     if (this.pctEl) this.pctEl.textContent = `${this.pct}%`;
     if (this.fillEl && this.fillEl.style) this.fillEl.style.width = `${this.pct}%`;
     if (this.detailEl && detail) this.detailEl.textContent = detail;
@@ -115,6 +178,7 @@ class SyncProgressBar {
     if (this.closed) return;
     this.closed = true;
     this.pct = 100;
+    if (summary) this.lastDetail = summary;
     if (this.plugin && typeof this.plugin.setSyncStatusProgress === 'function') {
       this.plugin.setSyncStatusProgress(null);
     }
@@ -131,13 +195,36 @@ class SyncProgressBar {
     }
     if (this.detailEl && summary) this.detailEl.textContent = summary;
 
-    if (this.notice && typeof this.notice.hide === 'function') {
-      const delay = level === 'done' ? 3000 : 5000;
-      setTimeout(() => {
-        try { this.notice.hide(); } catch {}
-      }, delay);
+    // Keep completion visible for 10 seconds before fading out & removing
+    if (this.rootEl) {
+      if (this.hideTimer) clearTimeout(this.hideTimer);
+      if (this.fadeTimer) clearTimeout(this.fadeTimer);
+      this.hideTimer = setTimeout(() => {
+        this.hideTimer = null;
+        if (this.rootEl && this.rootEl.classList) this.rootEl.classList.add('is-hiding');
+        this.fadeTimer = setTimeout(() => this.dispose(), 300);
+      }, 10000);
+    } else if (this.notice) {
+      if (this.hideTimer) clearTimeout(this.hideTimer);
+      this.hideTimer = setTimeout(() => this.dispose(), 10000);
     } else if (!this.silent && summary) {
-      new Notice(summary);
+      new Notice(summary, 10000);
+    }
+  }
+
+  dispose() {
+    if (this.hideTimer) { clearTimeout(this.hideTimer); this.hideTimer = null; }
+    if (this.fadeTimer) { clearTimeout(this.fadeTimer); this.fadeTimer = null; }
+    if (this.rootEl && this.rootEl.parentNode) {
+      try { this.rootEl.parentNode.removeChild(this.rootEl); } catch {}
+    }
+    this.rootEl = null;
+    if (this.notice && typeof this.notice.hide === 'function') {
+      try { this.notice.hide(); } catch {}
+    }
+    this.notice = null;
+    if (this.plugin && this.plugin.activeProgressBar === this) {
+      this.plugin.activeProgressBar = null;
     }
   }
 }
@@ -1610,6 +1697,9 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     if (this.createFlushTimer) clearTimeout(this.createFlushTimer);
     for (const t of this.modifyTimers.values()) clearTimeout(t);
     this.modifyTimers.clear();
+    if (this.activeProgressBar && typeof this.activeProgressBar.dispose === 'function') {
+      this.activeProgressBar.dispose();
+    }
   }
 
   async saveSettings() {
@@ -2825,7 +2915,11 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
   async syncNow(silent = false) {
     if (this.syncing) {
       if (!silent) {
-        new Notice(`⏳ 当前正在同步中${this.syncProgressText ? `（${this.syncProgressText}）` : ''}，请稍候`);
+        if (this.activeProgressBar && typeof this.activeProgressBar.show === 'function') {
+          this.activeProgressBar.show();
+        } else {
+          new Notice(`⏳ 当前正在同步中${this.syncProgressText ? `（${this.syncProgressText}）` : ''}，请稍候`);
+        }
       }
       return;
     }
@@ -3426,7 +3520,11 @@ module.exports = class ChuanshiKbPlugin extends Plugin {
     if (folder.path === '/' || folder.path === '') return this.syncNow(false);
     if (this.isIgnoredPath(folder.path)) return;
     if (this.syncing) {
-      new Notice(`⏳ 当前正在同步中${this.syncProgressText ? `（${this.syncProgressText}）` : ''}，请稍候`);
+      if (this.activeProgressBar && typeof this.activeProgressBar.show === 'function') {
+        this.activeProgressBar.show();
+      } else {
+        new Notice(`⏳ 当前正在同步中${this.syncProgressText ? `（${this.syncProgressText}）` : ''}，请稍候`);
+      }
       return;
     }
     if (!(await this.ensureLoggedIn(false))) return;
